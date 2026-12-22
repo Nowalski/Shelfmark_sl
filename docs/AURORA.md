@@ -18,6 +18,10 @@ Shelfmark looks in Aurora's default cache folder, the folder recorded from Auror
 
 The inventory snapshot itself is in `store/inventory/<name>.inv` inside the cache folder. You can also choose that file with **Browse**.
 
+## Preview: cleanup inside Aurora
+
+A [draft pull request](https://github.com/Aurora-Viewer/Aurora-Viewer/pull/3778) to Aurora Viewer, by the author of Shelfmark, proposes sorting and cleaning up your inventory in the viewer itself. **Auto-sort** files loose items and unpacked deliveries into folders by body and by kind, with a preview and Undo. **Clean up** sets old items, duplicates, demos and empty folders aside in a Pre-Trash folder. It is not part of Aurora yet, has no ready-made download, and still needs testing on the live grid.
+
 ## Item thumbnails
 
 Selecting an item that has a thumbnail shows it if Aurora has already downloaded that picture. Aurora keeps it as an encrypted JPEG 2000 file in `store/tex/<name>.j2c`; Shelfmark decrypts and decodes it in memory and saves nothing to disk. It looks next to the imported snapshot first, then in the cache folders listed above.

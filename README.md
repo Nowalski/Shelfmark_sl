@@ -44,6 +44,15 @@ For the newest snapshot, close the viewer before importing or refreshing so the 
 - **Move an item to Trash:** on Windows, use the experimental Firestorm Mini build on the Second Life main grid. Firestorm asks you to confirm each move, and Shelfmark checks the live folder before updating its catalogue. Moving items to other folders remains paused; do that in Firestorm.
 - **Use a local catalogue on other platforms:** Windows, macOS, and Linux builds can import and browse snapshots. Live Firestorm connection and Trash actions are currently Windows-only.
 
+## Preview: inventory cleanup inside Aurora Viewer
+
+If you use Aurora Viewer, the author of Shelfmark has proposed adding inventory cleanup to the viewer itself, so you would not need a separate app for it. It is a [draft pull request](https://github.com/Aurora-Viewer/Aurora-Viewer/pull/3778):
+
+- **Auto-sort** files loose items and unpacked deliveries into folders by body and by kind, with a preview first and Undo afterwards.
+- **Clean up** sets old items, duplicates, demos and empty folders aside in a Pre-Trash folder.
+
+This is a preview under review. It is not part of Aurora Viewer yet, there is no ready-made download, and it still needs testing on the live grid. Shelfmark continues to support both viewers.
+
 ## Your data stays on your device
 
 Shelfmark reads the Firestorm cache you select. It does not send your inventory, notes, tags, or photos to a Shelfmark service, and it never asks for your Second Life password. The cache file is read-only. The desktop app contacts GitHub Releases to check for signed updates; see [privacy and local data](docs/USER_GUIDE.md#updates-and-local-data).
