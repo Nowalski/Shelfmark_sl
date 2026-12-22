@@ -672,10 +672,14 @@ fn cache_avatar_id(file_name: &str) -> Option<String> {
 
     let (owner, grid) = stem.split_once('.').unwrap_or((stem, "secondlife"));
     let owner = uuid::Uuid::parse_str(owner).ok()?.to_string();
-    if grid.is_empty()
-        || grid.len() > 64
-        || !grid.chars().all(|character| {
-            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+    // Other grids are identified by host name, so dots are expected
+    // (`login.example.org`, or `localhost_9000` for a port).
+    if grid.len() > 64
+        || grid.split('.').any(|label| {
+            label.is_empty()
+                || !label.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+                })
         })
     {
         return None;
@@ -854,6 +858,18 @@ mod tests {
         assert_eq!(
             cache_avatar_id("20000000-0000-0000-0000-000000000002.grid_test.inv.llsd.gz"),
             Some("20000000-0000-0000-0000-000000000002@grid_test".into())
+        );
+        assert_eq!(
+            cache_avatar_id("20000000-0000-0000-0000-000000000002.login.osgrid.org.inv.llsd.gz"),
+            Some("20000000-0000-0000-0000-000000000002@login.osgrid.org".into())
+        );
+        assert_eq!(
+            cache_avatar_id("20000000-0000-0000-0000-000000000002..inv"),
+            None
+        );
+        assert_eq!(
+            cache_avatar_id("20000000-0000-0000-0000-000000000002.a..b.inv"),
+            None
         );
         assert_eq!(
             cache_avatar_id("20000000-0000-0000-0000-000000000002.inv"),
