@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — 2026-12-22
+
+- Fixed the live connection to Firestorm 7.2.5, which ignored the way Shelfmark asked it to start its helper. Installation folders with spaces or an apostrophe now work too.
+- Fixed Firestorm Mini refusing every Trash request. The Mini viewer itself is unchanged and does not need to be reinstalled.
+- Shelfmark now waits for you to log in before reading the active avatar, notices when the viewer closes, and says so when a Trash request may have worked but could not be checked.
+- Search now includes your private notes, which stay on your device.
+- Item thumbnails are shown for Aurora Viewer snapshots. See [Aurora notes](docs/AURORA.md).
+- Fixed collections and keep-safe marks being removed without asking first in the desktop app.
+- Fixed searches for symbols or very long words listing the whole inventory, and accented or partly typed words finding nothing.
+- Fixed the result list jumping back to the start after saving a tag or adding to a collection.
+- Fixed **Keep as item photo** failing in the desktop app.
+- Fixed restoring a profile when a stored profile is damaged, and old tags staying searchable after a restore.
+- Shelfmark now finds caches from Firestorm's OpenSim build and imports caches from other grids, and reads a custom cache folder on macOS and Linux.
+- Improved keyboard focus, shortcuts and the narrow-window layout, and updated development dependencies with known security advisories.
+
 ## 0.2.1 — 2026-11-13
 
 - Added Aurora Viewer support: Shelfmark finds Aurora's encrypted inventory cache, reads Aurora's cache key from the system credential store (read-only), and imports the snapshot like a Firestorm one. Live actions remain Firestorm-only. See [Aurora notes](docs/AURORA.md).

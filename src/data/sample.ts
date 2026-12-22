@@ -1,6 +1,12 @@
 import type { InventoryItem } from '../domain/types';
 
 const avatarId = 'sample-avatar';
+// Keep the fictional dates recent, so "Recently added" always has something to show.
+const DAY_MS = 86_400_000;
+const NEWEST_SAMPLE_DATE = Date.parse('2026-09-27');
+const dateShift = Math.floor((Date.now() - NEWEST_SAMPLE_DATE) / DAY_MS - 2) * DAY_MS;
+const shiftDate = (date: string) => new Date(Date.parse(date) + dateShift).toISOString().slice(0, 10);
+
 const item = (
   id: string,
   name: string,
@@ -8,7 +14,7 @@ const item = (
   kind: InventoryItem['kind'],
   createdAt: string,
   extra: Partial<InventoryItem> = {},
-): InventoryItem => ({ id, avatarId, name, path, kind, createdAt, tags: [], ...extra });
+): InventoryItem => ({ id, avatarId, name, path, kind, createdAt: shiftDate(createdAt), tags: [], ...extra });
 
 export const sampleItems: InventoryItem[] = [
   item('sm-001', 'Harbor wool coat — Legacy', ['Clothing', 'North Studio', 'Winter 2025'], 'Clothing', '2026-08-17', { creatorId: '8f04…c218', description: 'Wool outerwear with a fitted waist.', tags: ['outerwear', 'legacy'] }),

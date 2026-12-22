@@ -672,16 +672,7 @@ fn cache_avatar_id(file_name: &str) -> Option<String> {
 
     let (owner, grid) = stem.split_once('.').unwrap_or((stem, "secondlife"));
     let owner = uuid::Uuid::parse_str(owner).ok()?.to_string();
-    // Other grids are identified by host name, so dots are expected
-    // (`login.example.org`, or `localhost_9000` for a port).
-    if grid.len() > 64
-        || grid.split('.').any(|label| {
-            label.is_empty()
-                || !label.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
-                })
-        })
-    {
+    if !crate::inventory::is_grid_id(grid) {
         return None;
     }
     Some(format!("{owner}@{}", grid.to_ascii_lowercase()))

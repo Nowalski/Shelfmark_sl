@@ -28,7 +28,7 @@ The release workflow runs when a tag matching `app-v<version>` is pushed. The ve
 1. Update all three version fields and the matching package lock entry.
 2. Confirm the public updater key in `src-tauri/tauri.conf.json` matches the private key held in the repository’s GitHub Actions secrets.
 3. Keep `TAURI_SIGNING_PRIVATE_KEY` and, when applicable, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in GitHub Actions secrets. Never commit either value.
-4. Commit the release changes and push the matching tag, for example `app-v0.2.0`.
+4. Commit the release changes and push the matching tag, for example `app-v0.3.0`.
 5. The workflow tests and builds Windows, macOS (Apple silicon and Intel), and Linux packages, then creates a draft release. Review its installers and updater manifest, then publish the draft.
 
 The app checks `https://github.com/Nowalski/Shelfmark_sl/releases/latest/download/latest.json` for signed updates. The browser preview does not use the desktop updater. A new repository does not inherit another repository’s Actions secrets, so the updater key must be configured in the public repository before its first release.

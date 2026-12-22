@@ -334,6 +334,19 @@ fn check_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     }
 }
 
+/// Whether a cache file name's suffix can name a grid. Grids other than Second
+/// Life are identified by host name, so dots are expected (`login.example.org`,
+/// or `localhost_9000` for a port).
+pub(crate) fn is_grid_id(value: &str) -> bool {
+    value.len() <= 64
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        })
+}
+
 pub fn apply_cache_namespace(snapshot: &mut Snapshot, path: &Path) -> Result<(), String> {
     let filename = path.file_name().and_then(|name| name.to_str()).ok_or(
         "The selected cache needs its original Firestorm filename to keep grids separate.",
@@ -356,12 +369,7 @@ pub fn apply_cache_namespace(snapshot: &mut Snapshot, path: &Path) -> Result<(),
         let suffix = stem.strip_prefix(&owner_id)
             .and_then(|tail| tail.strip_prefix('.'))
             .ok_or("This file name does not match its inventory owner. Keep the original Firestorm cache name and import again.")?;
-        if suffix.is_empty()
-            || suffix.len() > 64
-            || !suffix
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        {
+        if !is_grid_id(suffix) {
             return Err("The Firestorm grid name in this cache file is not recognized. The cache has not been changed.".into());
         }
         suffix.to_ascii_lowercase()
@@ -670,6 +678,26 @@ mod tests {
             alternate_grid.avatar_id,
             "20000000-0000-0000-0000-000000000002@grid_test"
         );
+    }
+
+    #[test]
+    fn accepts_grids_named_by_host_and_rejects_malformed_grid_names() {
+        let owner = "20000000-0000-0000-0000-000000000002";
+        let import_as = |file: String| {
+            let mut snapshot = Snapshot {
+                format_version: SUPPORTED_FIRESTORM_CACHE_VERSION,
+                avatar_id: owner.into(),
+                categories: Vec::new(),
+                items: Vec::new(),
+            };
+            apply_cache_namespace(&mut snapshot, Path::new(&file)).map(|()| snapshot.avatar_id)
+        };
+        assert_eq!(
+            import_as(format!("{owner}.login.osgrid.org.inv.llsd.gz")).unwrap(),
+            format!("{owner}@login.osgrid.org")
+        );
+        assert!(import_as(format!("{owner}.a..b.inv.llsd.gz")).is_err());
+        assert!(import_as(format!("{owner}.bad grid.inv.llsd.gz")).is_err());
     }
 
     #[test]

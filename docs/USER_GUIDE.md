@@ -13,7 +13,7 @@ Use **Browse** for a custom cache folder. Firestorm cache files usually end in `
 
 ## Find and review items
 
-Use **Find** to search item names, descriptions, folder paths, and your tags. Search does not include your private notes. Narrow results by item type, sort by name or cache timestamp, or open a saved search.
+Use **Find** to search item names, descriptions, folder paths, your tags, and your private notes. Narrow results by item type, sort by name or cache timestamp, or open a saved search.
 
 Use **Folders** to follow the original inventory tree. **Recently added** uses timestamps recorded in the cache, not purchase history. An older or partial snapshot can make recent items or other results incomplete.
 
@@ -25,7 +25,7 @@ The **Keep safe** control and automatic safety clues are local reminders for rev
 
 ## Keep personal notes and collections
 
-Select an item to add your own tags and notes. Create collections to keep related items together, and add a cover or reference photo. These details belong to the local Shelfmark profile. When a Firestorm thumbnail is available, you can preview it locally and choose **Keep as item photo**.
+Select an item to add your own tags and notes. Create collections to keep related items together, and add a cover or reference photo. These details belong to the local Shelfmark profile. When the viewer has cached a thumbnail, you can preview it locally and choose **Keep as item photo**.
 
 To move your personal setup to another device, use **Settings → Personal data file → Export profile**. The profile file includes your local labels, tags, notes, saved searches, collections, keep-safe marks, and photos. It does not include the inventory cache or the catalogue index. On the new device, restore the profile and import the matching Firestorm cache.
 

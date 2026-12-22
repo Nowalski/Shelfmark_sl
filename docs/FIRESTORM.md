@@ -4,7 +4,7 @@ Shelfmark imports the inventory cache written by Firestorm. It reads the selecte
 
 ## Cache discovery
 
-Shelfmark checks the standard Firestorm cache location for your platform and, on Windows, the custom `CacheLocation` saved in Firestorm settings. Choose **Browse** to select another folder.
+Shelfmark checks the standard Firestorm cache locations for your platform, including the separate one used by the OpenSim build on Windows and macOS, and the custom `CacheLocation` saved in Firestorm settings. Choose **Browse** to select another folder.
 
 During discovery, Shelfmark lists matching cache files and reads file names, modification dates, and optional cached avatar names. It parses the selected inventory file only after you confirm the import. The cache itself remains read-only.
 

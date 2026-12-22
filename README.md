@@ -38,7 +38,7 @@ For the newest snapshot, close the viewer before importing or refreshing so the 
 
 ## What Shelfmark does
 
-- **Find items:** search names, descriptions, folder paths, and your local tags; sort by name or recent cache timestamps.
+- **Find items:** search names, descriptions, folder paths, and your own tags and notes; sort by name or recent cache timestamps.
 - **Review your catalogue:** browse the original folder tree, filter by item type, look through empty folders, and inspect candidate groups such as possible duplicates or packages. These groups are clues, not verdicts.
 - **Keep your own context:** add private notes and tags, save searches, mark items or folders to revisit, and make collections with reference photos.
 - **Move an item to Trash:** on Windows, use the experimental Firestorm Mini build on the Second Life main grid. Firestorm asks you to confirm each move, and Shelfmark checks the live folder before updating its catalogue. Moving items to other folders remains paused; do that in Firestorm.

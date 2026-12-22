@@ -2074,7 +2074,7 @@ function App() {
     const thumbnailUrl = selectedThumbnailUrl;
     await changeLocalPhoto(key, async () => {
       await saveLocalImage(key, dataUrlToBlob(thumbnailUrl));
-    }, `Firestorm preview saved for ${selected.name}.`);
+    }, `Cached preview saved for ${selected.name}.`);
   }
 
   async function removeItemImage() {
@@ -2376,7 +2376,7 @@ function App() {
                       {selectedImageUrl
                         ? <img className="selected-item-image" src={selectedImageUrl} alt={`Your reference photo for ${selected.name}`} />
                         : selectedThumbnailUrl
-                          ? <><img className="selected-item-image" src={selectedThumbnailUrl} alt={`Local Firestorm thumbnail for ${selected.name}`} /><small className="firestorm-preview-note">Firestorm cache preview · local only</small></>
+                          ? <><img className="selected-item-image" src={selectedThumbnailUrl} alt={`Local viewer thumbnail for ${selected.name}`} /><small className="firestorm-preview-note">Viewer cache preview · local only</small></>
                           : <div className="empty-item-image"><ImagePlus size={17} /><span>Add a photo or outfit reference.</span></div>}
                       <div className="personal-image-actions">
                         <label className="image-add-button"><ImagePlus size={14} /><span>{photoBusy ? 'Saving photo…' : selectedImageUrl ? 'Replace photo' : 'Add item photo'}</span><input ref={itemImageInputRef} disabled={photoBusy || profileBusy} type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => void addItemImage(event)} /></label>
