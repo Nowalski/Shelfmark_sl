@@ -57,7 +57,8 @@ const TEXTURE_FOLDER: &str = "tex";
 /// A sealed texture: header, plain bytes and one tag per chunk.
 const MAX_SEALED_TEXTURE_BYTES: u64 = (HEADER
     + texture_preview::MAX_TEXTURE_BYTES
-    + (texture_preview::MAX_TEXTURE_BYTES / CHUNK + 1) * TAG) as u64;
+    + (texture_preview::MAX_TEXTURE_BYTES / CHUNK + 1) * TAG)
+    as u64;
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The format version Aurora writes in its inventory cache today.
@@ -560,8 +561,8 @@ pub fn inspect_cache_file(path: &Path) -> Result<CacheCandidate, String> {
         .map(|id| scoped_avatar_id(&id));
     if avatar.is_none() {
         // Not a known account's file name: open it to find its owner.
-        let too_large = std::fs::metadata(path)
-            .map_or(true, |m| m.len() > inventory::MAX_COMPRESSED_BYTES);
+        let too_large =
+            std::fs::metadata(path).map_or(true, |m| m.len() > inventory::MAX_COMPRESSED_BYTES);
         if too_large {
             return Err("The selected file is larger than the supported 1 GB limit.".into());
         }
