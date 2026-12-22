@@ -7,6 +7,8 @@
 //!   128 bits (hex) of HMAC-SHA256(names key, agent UUID bytes);
 //! * contents: AES-256-GCM in 64 KiB chunks under a per-file key (HKDF-SHA256
 //!   of the installation key and the file's salt), see `aurora-assets/src/sealed.rs`;
+//! * textures, item thumbnails included: `<cache>/store/tex/<name>.j2c`, a
+//!   JPEG2000 codestream sealed and named the same way from the texture UUID;
 //! * installation key: 32 random bytes in the OS credential store (service
 //!   "Aurora Viewer cache", account "disk cache key v1"), or `config/cache.key`
 //!   when no credential store is available (`aurora-viewer/src/cache_key.rs`);
@@ -21,9 +23,12 @@
 use crate::discovery::CacheCandidate;
 use crate::inventory::{self, Snapshot};
 use crate::llsd::{self, Value};
+use crate::texture_preview;
 use ring::{aead, hkdf, hmac};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 /// Grid label for catalogues imported from Aurora. Aurora's inventory cache is
@@ -47,6 +52,12 @@ const KEY_ACCOUNT: &str = "disk cache key v1";
 const KEY_FILE: &str = "cache.key";
 const CHOSEN_CACHE_ROOT: &str = "AuroraViewerCache";
 const ASSET_STORE: &str = "store";
+const INVENTORY_FOLDER: &str = "inventory";
+const TEXTURE_FOLDER: &str = "tex";
+/// A sealed texture: header, plain bytes and one tag per chunk.
+const MAX_SEALED_TEXTURE_BYTES: u64 = (HEADER
+    + texture_preview::MAX_TEXTURE_BYTES
+    + (texture_preview::MAX_TEXTURE_BYTES / CHUNK + 1) * TAG) as u64;
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The format version Aurora writes in its inventory cache today.
@@ -120,7 +131,7 @@ impl InstallKey {
                 &mut file[read..read + n + TAG],
             )
             .map_err(|_| {
-                "Aurora's cache key does not open this file. It may belong to another Aurora installation or Windows account, or Aurora reset its cache key.".to_string()
+                "Aurora's cache key does not open this file. It may belong to another Aurora installation or user account, or Aurora reset its cache key.".to_string()
             })?;
             file.copy_within(read..read + n, write);
             read += n + TAG;
@@ -301,9 +312,41 @@ fn scoped_avatar_id(id: &uuid::Uuid) -> String {
 
 // ---------------------------------------------------------------- key
 
+/// The result of the last key read, so that looking at thumbnails does not ask
+/// the credential store (and possibly the user) again for every item. Kept in
+/// memory only.
+type KeyMemory = Mutex<Option<Result<InstallKey, String>>>;
+
+static KEY_MEMORY: KeyMemory = Mutex::new(None);
+
+/// Read the key now and remember the outcome. The lock is held while reading
+/// so that concurrent callers cannot each open a credential-store prompt.
+fn read_into(
+    memory: &KeyMemory,
+    read: impl FnOnce() -> Result<InstallKey, String>,
+) -> Result<InstallKey, String> {
+    let mut slot = memory.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.insert(read()).clone()
+}
+
+/// The remembered key, reading it only if it was never read. A refusal or
+/// failure is remembered too, until the next [`load_key`].
+fn recall(
+    memory: &KeyMemory,
+    read: impl FnOnce() -> Result<InstallKey, String>,
+) -> Option<InstallKey> {
+    let mut slot = memory.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.get_or_insert_with(read).clone().ok()
+}
+
+/// Read Aurora's installation key afresh, for discovery and import.
+pub fn load_key() -> Result<InstallKey, String> {
+    read_into(&KEY_MEMORY, read_key)
+}
+
 /// Read Aurora's installation key. Read-only: a missing key is an error, never
 /// replaced, because a new key would make Aurora discard its whole cache.
-pub fn load_key() -> Result<InstallKey, String> {
+fn read_key() -> Result<InstallKey, String> {
     let mut store_error = None;
     match keyring::Entry::new(KEY_SERVICE, KEY_ACCOUNT) {
         Ok(entry) => match entry.get_secret() {
@@ -328,6 +371,79 @@ pub fn load_key() -> Result<InstallKey, String> {
         Some(error) => format!("Shelfmark could not read Aurora's cache key from the system credential store ({error}). Start Aurora once on this computer and account, then try again."),
         None => "Aurora's cache key was not found on this computer. Log in with Aurora once on this computer and account, then try again.".into(),
     })
+}
+
+// ---------------------------------------------------------------- thumbnails
+
+/// Whether a catalogue came from Aurora, whose texture cache has its own format.
+pub fn is_aurora_avatar(avatar_id: &str) -> bool {
+    avatar_id
+        .rsplit_once('@')
+        .is_some_and(|(_, grid)| grid == AURORA_GRID_ID)
+}
+
+/// Return a data URL for an item thumbnail held in Aurora's texture cache.
+/// `inventory_dir` is the folder the imported snapshot was read from. Anything
+/// missing or unrecognised gives `None`.
+pub fn load_thumbnail(inventory_dir: &Path, thumbnail_id: &str) -> Option<String> {
+    let stores = texture_stores(inventory_dir, &cache_dirs());
+    thumbnail_from(&stores, thumbnail_id, || recall(&KEY_MEMORY, read_key))
+}
+
+/// The stores that may hold textures: the one the snapshot came from, then
+/// Aurora's own cache folders (for a snapshot chosen from a copy elsewhere).
+fn texture_stores(inventory_dir: &Path, cache_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let is_named = |path: &Path, name: &str| {
+        path.file_name()
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+    };
+    let own = inventory_dir
+        .parent()
+        .filter(|store| is_named(inventory_dir, INVENTORY_FOLDER) && is_named(store, ASSET_STORE))
+        .map(Path::to_path_buf);
+    own.into_iter()
+        .chain(cache_dirs.iter().map(|dir| dir.join(ASSET_STORE)))
+        .filter(|store| store.join(TEXTURE_FOLDER).is_dir())
+        .collect()
+}
+
+/// `key` is only called when there is a texture cache to read.
+fn thumbnail_from(
+    stores: &[PathBuf],
+    thumbnail_id: &str,
+    key: impl FnOnce() -> Option<InstallKey>,
+) -> Option<String> {
+    let id = uuid::Uuid::parse_str(thumbnail_id).ok()?;
+    if id.is_nil() || stores.is_empty() {
+        return None;
+    }
+    let key = key()?;
+    // Complete downloads only: Aurora's `.part` files hold a cut-off
+    // codestream, which the decoder rejects or renders blank.
+    let file_name = format!("{}.j2c", key.file_stem(&id));
+    stores.iter().find_map(|store| {
+        let bytes = read_sealed_texture(&store.join(TEXTURE_FOLDER), &file_name, &key)?;
+        texture_preview::jpeg2000_data_url(&bytes)
+    })
+}
+
+fn read_sealed_texture(folder: &Path, file_name: &str, key: &InstallKey) -> Option<Vec<u8>> {
+    let folder = folder.canonicalize().ok()?;
+    let path = folder.join(file_name).canonicalize().ok()?;
+    if !path.starts_with(&folder) || !path.is_file() {
+        return None;
+    }
+    let mut sealed = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SEALED_TEXTURE_BYTES + 1)
+        .read_to_end(&mut sealed)
+        .ok()?;
+    if sealed.len() as u64 > MAX_SEALED_TEXTURE_BYTES {
+        return None;
+    }
+    // Authentication also rejects a file that is damaged or still being written.
+    key.open(sealed).ok()
 }
 
 // ---------------------------------------------------------------- discovery
@@ -444,6 +560,11 @@ pub fn inspect_cache_file(path: &Path) -> Result<CacheCandidate, String> {
         .map(|id| scoped_avatar_id(&id));
     if avatar.is_none() {
         // Not a known account's file name: open it to find its owner.
+        let too_large = std::fs::metadata(path)
+            .map_or(true, |m| m.len() > inventory::MAX_COMPRESSED_BYTES);
+        if too_large {
+            return Err("The selected file is larger than the supported 1 GB limit.".into());
+        }
         let bytes =
             std::fs::read(path).map_err(|e| format!("Could not read the selected file: {e}"))?;
         let plain = key.open(bytes)?;
@@ -457,7 +578,8 @@ pub fn inspect_cache_file(path: &Path) -> Result<CacheCandidate, String> {
 pub fn aurora_is_running() -> Option<bool> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("tasklist")
+    let tasklist = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/tasklist.exe");
+    let output = std::process::Command::new(tasklist)
         .args(["/FI", "IMAGENAME eq aurora-viewer.exe", "/FO", "CSV", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -1019,6 +1141,103 @@ mod tests {
         write(&L::M(vec![("version", L::I(99))]), &mut doc);
         let error = parse_plain_inventory(&doc, None, &|| false, &mut |_, _, _| {}).unwrap_err();
         assert!(error.contains("version 99"));
+    }
+
+    /// Made with Python's `cryptography` from the format description, so that
+    /// the reader is not only checked against its own writer: key 00..1f.
+    #[test]
+    fn matches_independently_computed_name_and_seal() {
+        let key = InstallKey::from_bytes(std::array::from_fn(|i| i as u8));
+        let id = uuid::Uuid::parse_str("30000000-0000-0000-0000-000000000003").unwrap();
+        assert_eq!(key.file_stem(&id), "843ab81841d53ef8a4a5fd9e9d23b879");
+        let sealed = "4155534c6465666768696a6b6c6d6e6f7071727311000000000000008062fbbe03f4032775274b0ba764e1ef9c6be92ceb91063689684e266d692663c4";
+        let sealed = (0..sealed.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&sealed[at..at + 2], 16).unwrap())
+            .collect();
+        assert_eq!(key.open(sealed).unwrap(), b"Shelfmark fixture");
+    }
+
+    const THUMBNAIL: &str = "60000000-0000-0000-0000-000000000006";
+    /// An 8x6 JPEG2000 codestream.
+    const J2K: &str = "/0//UQAvAAAAAAAIAAAABgAAAAAAAAAAAAAACAAAAAYAAAAAAAAAAAADBwEBBwEBBwEB/1IADAAAAAEAAgQEAAH/XAAKQEBISFBISFD/ZAAlAAFDcmVhdGVkIGJ5IE9wZW5KUEVHIHZlcnNpb24gMi41LjT/kAAKAAAAAABCAAH/k9+AIAlcOVrfgCgGkTpMj8AiCH/H2ggADQL5f6A+EMAI/3+AwfODABvtv6H1AoAMvygR34D/2Q==";
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("shelfmark-aurora-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn thumbnail_comes_from_the_sealed_texture_cache_of_the_snapshot() {
+        use base64::Engine as _;
+        let root = temp_dir();
+        let inventory = root.join("store").join("inventory");
+        let tex = root.join("store").join("tex");
+        std::fs::create_dir_all(&inventory).unwrap();
+        std::fs::create_dir_all(&tex).unwrap();
+        let key = InstallKey::from_bytes([4; 32]);
+        let image = base64::engine::general_purpose::STANDARD
+            .decode(J2K)
+            .unwrap();
+        let id = uuid::Uuid::parse_str(THUMBNAIL).unwrap();
+        let file = tex.join(format!("{}.j2c", key.file_stem(&id)));
+        std::fs::write(&file, key.seal(&image, [2; SALT])).unwrap();
+
+        let stores = texture_stores(&inventory, &[]);
+        assert_eq!(stores, vec![root.join("store")]);
+        let load = |key: InstallKey| thumbnail_from(&stores, THUMBNAIL, || Some(key));
+        assert!(load(key.clone())
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        // Wrong key, no key, another texture, damaged, unsealed, oversized.
+        assert!(load(InstallKey::from_bytes([5; 32])).is_none());
+        assert!(thumbnail_from(&stores, THUMBNAIL, || None).is_none());
+        let other = "60000000-0000-0000-0000-000000000007";
+        assert!(thumbnail_from(&stores, other, || Some(key.clone())).is_none());
+        let mut damaged = key.seal(&image, [2; SALT]);
+        damaged.pop();
+        std::fs::write(&file, damaged).unwrap();
+        assert!(load(key.clone()).is_none());
+        std::fs::write(&file, &image).unwrap();
+        assert!(load(key.clone()).is_none());
+        let huge = vec![0; texture_preview::MAX_TEXTURE_BYTES + 1];
+        std::fs::write(&file, key.seal(&huge, [2; SALT])).unwrap();
+        assert!(load(key.clone()).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_copied_elsewhere_uses_auroras_cache_and_no_cache_needs_no_key() {
+        let root = temp_dir();
+        std::fs::create_dir_all(root.join("cache/store/tex")).unwrap();
+        std::fs::create_dir_all(root.join("copy")).unwrap();
+        let stores = texture_stores(&root.join("copy"), &[root.join("cache")]);
+        assert_eq!(stores, vec![root.join("cache").join("store")]);
+        let none = texture_stores(&root.join("copy"), &[]);
+        assert!(thumbnail_from(&none, THUMBNAIL, || panic!("key read")).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn thumbnails_read_the_key_once_until_it_is_loaded_again() {
+        let memory = KeyMemory::new(None);
+        let reads = std::cell::Cell::new(0);
+        let denied = || {
+            reads.set(reads.get() + 1);
+            Err("denied".to_string())
+        };
+        assert!(recall(&memory, denied).is_none());
+        assert!(recall(&memory, denied).is_none());
+        assert_eq!(reads.get(), 1);
+        read_into(&memory, || Ok(InstallKey::from_bytes([1; 32]))).unwrap();
+        assert!(recall(&memory, denied).is_some());
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn recognises_aurora_catalogues() {
+        assert!(is_aurora_avatar(&format!("{AGENT}@aurora")));
+        assert!(!is_aurora_avatar(&format!("{AGENT}@secondlife")));
     }
 
     #[test]

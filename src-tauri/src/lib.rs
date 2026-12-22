@@ -391,7 +391,11 @@ async fn get_inventory_thumbnail_preview(
             else {
                 return Ok(None);
             };
-            Ok(texture_preview::load_data_url(&cache_dir, &thumbnail_id))
+            Ok(if aurora::is_aurora_avatar(&avatar_id) {
+                aurora::load_thumbnail(&cache_dir, &thumbnail_id)
+            } else {
+                texture_preview::load_data_url(&cache_dir, &thumbnail_id)
+            })
         })
         .await
         .map_err(|error| format!("Could not prepare this local thumbnail: {error}"))??;
