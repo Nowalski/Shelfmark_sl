@@ -262,20 +262,37 @@ export function parseProfileBackup(serialized: string): ProfileBackup {
   };
 }
 
-export function avatarTagsFromBackup(backup: ProfileBackup): AvatarTagBackup[] {
-  return Object.entries(backup.localStorage)
+/**
+ * Tag sets to write into the desktop index on restore. Avatars that lose their
+ * preferences get an empty set, or their old tags would stay searchable.
+ */
+export function avatarTagsFromBackup(backup: ProfileBackup, replaced: Record<string, string> = {}): AvatarTagBackup[] {
+  const restored = Object.entries(backup.localStorage)
     .filter(([key]) => key !== PROFILE_LABELS_KEY)
     .map(([key, value]) => ({ avatarId: key.slice('shelfmark:'.length), itemTags: normalizePreferences(JSON.parse(value) as unknown).itemTags }));
+  const dropped = Object.keys(replaced)
+    .filter((key) => key !== PROFILE_LABELS_KEY && !(key in backup.localStorage))
+    .map((key) => ({ avatarId: key.slice('shelfmark:'.length), itemTags: {} }));
+  return [...restored, ...dropped];
 }
 
-export function replaceProfileStorage(storage: ProfileStorage, values: Record<string, string>): void {
-  const previous: Record<string, string> = {};
+/**
+ * The values a restore overwrites, exactly as stored, for rollback. Unlike an
+ * export this must not validate: restoring is how a damaged profile is fixed.
+ */
+export function snapshotProfileStorage(storage: StorageLike): Record<string, string> {
+  const values: Record<string, string> = {};
   for (let index = 0; index < storage.length; index += 1) {
     const key = storage.key(index);
     if (!key || !key.startsWith('shelfmark:') || key.slice('shelfmark:'.length).startsWith('sample-')) continue;
     const value = storage.getItem(key);
-    if (value !== null) previous[key] = value;
+    if (value !== null) values[key] = value;
   }
+  return values;
+}
+
+export function replaceProfileStorage(storage: ProfileStorage, values: Record<string, string>): void {
+  const previous = snapshotProfileStorage(storage);
   const nextKeys = Object.keys(values);
   try {
     for (const key of Object.keys(previous)) storage.removeItem(key);

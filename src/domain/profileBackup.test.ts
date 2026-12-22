@@ -6,6 +6,7 @@ import {
   parseProfileBackup,
   PROFILE_LABELS_KEY,
   replaceProfileStorage,
+  snapshotProfileStorage,
 } from './profileBackup';
 
 class MemoryStorage {
@@ -62,6 +63,17 @@ describe('Shelfmark profile files', () => {
     expect(storage.getItem('shelfmark:new-avatar')).not.toBeNull();
     expect(storage.getItem('shelfmark:sample-avatar')).toContain('sample');
     expect(storage.getItem('shelfmark:sample-seed-complete')).toBe('true');
+  });
+
+  it('can snapshot a damaged profile for rollback and clears tags of dropped avatars', async () => {
+    const storage = new MemoryStorage();
+    storage.setItem('shelfmark:damaged', '{');
+    storage.setItem('shelfmark:sample-avatar', '{}');
+    const previous = snapshotProfileStorage(storage);
+    expect(previous).toEqual({ 'shelfmark:damaged': '{' });
+
+    const backup = parseProfileBackup(await createProfileBackup(new MemoryStorage(), []));
+    expect(avatarTagsFromBackup(backup, previous)).toEqual([{ avatarId: 'damaged', itemTags: {} }]);
   });
 
   it('restores legacy profiles without keep-safe fields and rejects malformed marks', async () => {

@@ -35,7 +35,7 @@ export type CandidateCounts = {
 
 export type SearchHit = {
   item: InventoryItem;
-  match: 'Name' | 'Folder path' | 'Tag' | 'Description';
+  match: 'Name' | 'Folder path' | 'Tag' | 'Description' | 'Note';
   score: number;
 };
 

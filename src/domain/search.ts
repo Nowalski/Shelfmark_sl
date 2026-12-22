@@ -4,6 +4,8 @@ export type SearchOptions = {
   kind?: ItemKind | 'Any type';
   tags?: Record<string, string[]>;
   includeDescription?: boolean;
+  /** Items whose private note matches the query (see noteSearch.ts). */
+  noteItemIds?: ReadonlySet<string>;
 };
 
 export function normalize(value: string): string {
@@ -67,6 +69,7 @@ export function searchItems(
     if (!terms.length) return [{ item, match: 'Name' as const, score: 0 }];
     const hit = fields.find(([, text]) => fuzzyContains(text, terms));
     if (hit) return [{ item, match: hit[0], score: hit[2] }];
+    if (options.noteItemIds?.has(item.id)) return [{ item, match: 'Note' as const, score: 1 }];
     // People often remember one word from the name and another from the
     // folder trail ("wool winter"). Accept a match spread across fields, but
     // rank it below any single-field match.

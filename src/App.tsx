@@ -15,12 +15,14 @@ import { candidateReason, matchingPathSegments, searchItems } from './domain/sea
 import { readAvatarLabels, saveAvatarLabel } from './domain/avatarLabels';
 import { collectionImageKey, itemImageKey, listLocalImages, readLocalImage, readLocalImages, removeLocalImage, replaceLocalImages, saveLocalImage } from './domain/mediaStore';
 import { classifyItemSafety, createFolderProtectionResolver, folderSafetyLabel, folderSafetyReasons } from './domain/folderProtection';
-import { avatarTagsFromBackup, collectProfileStorage, createProfileBackup, decodeProfileImage, MAX_PROFILE_FILE_CHARS, parseProfileBackup, replaceProfileStorage, withProfileStorageOverrides, type ProfileBackup } from './domain/profileBackup';
+import { avatarTagsFromBackup, createProfileBackup, decodeProfileImage, MAX_PROFILE_FILE_CHARS, parseProfileBackup, replaceProfileStorage, snapshotProfileStorage, withProfileStorageOverrides, type ProfileBackup } from './domain/profileBackup';
 import type { CandidateCounts, ImportSummary, InventoryItem, ItemKind, LocalPreferences, SavedSearch } from './domain/types';
 import { sampleItems } from './data/sample';
 import { normalizeLocalPreferences } from './domain/preferences';
 import { useDialogFocus } from './domain/useDialogFocus';
 import { resizeImage } from './domain/imagePreparation';
+import { matchingNoteIds } from './domain/noteSearch';
+import { dataUrlToBlob } from './domain/dataUrl';
 import { createFolderIndex, getFolderTrail, INVENTORY_ROOT_ID, type FolderSummary } from './domain/folderIndex';
 
 type Page = 'home' | 'find' | 'folders' | 'empty-folders' | 'new' | 'collections' | 'review' | 'settings';
@@ -52,9 +54,13 @@ type StockLeapViewInspection = { name: string; result: unknown; error?: string }
 type StockLeapMoveResult = { item: { id: string; name: string; parentId: string; assetType: string }; previousParentId: string; previousParentName: string; destinationName: string; changed: boolean };
 type MoveFeedback = { itemId: string; state: 'pending' | 'success' | 'error'; message: string };
 type ImportProgress = { stage: string; completed: number; total: number | null };
-type RemoteData = { avatarId: string; query: string; kind: ItemKind | null; page: Page; candidateFilter: CandidateFilter; collectionView: string | null; sortMode: SortMode; snapshotRevision: number; items: InventoryItem[]; hasMore: boolean };
+type RemoteData = { avatarId: string; query: string; kind: ItemKind | null; page: Page; candidateFilter: CandidateFilter; collectionView: string | null; sortMode: SortMode; snapshotRevision: number; noteItemIds: string[]; items: InventoryItem[]; hasMore: boolean };
 type LiveLocationOverride = { avatarId: string; item: InventoryItem; previousParentFolderId: string; confirmedAt: string };
 type ItemContextMenuState = { item: InventoryItem; x: number; y: number };
+type ConfirmRequest = { title: string; body: string; confirmLabel: string; onConfirm: () => void };
+// Long enough for a click that took focus from the note field to finish first.
+const NOTE_SEARCH_RELEASE_MS = 250;
+const NARROW_DETAIL_QUERY = '(max-width: 900px)';
 
 const CANDIDATE_FILTERS: CandidateFilter[] = ['All clues', 'Demo-like name', 'Possible package', 'Possible body-fit variant', 'Possible duplicate', 'Notecard', 'Landmark'];
 // Stock LEAP cannot acknowledge or clear the viewer's inventory clipboard.
@@ -267,6 +273,13 @@ function App() {
   const [emptyFoldersLoadingMore, setEmptyFoldersLoadingMore] = useState(false);
   const [emptyFoldersError, setEmptyFoldersError] = useState('');
   const [remoteData, setRemoteData] = useState<RemoteData | null>(null);
+  const remoteDataRef = useRef(remoteData);
+  remoteDataRef.current = remoteData;
+  // While a note is being typed, search keeps using the notes from before the
+  // edit, so the item cannot leave the results from under the cursor.
+  const [noteFreeze, setNoteFreeze] = useState<{ avatarId: string; notes: Record<string, string> } | null>(null);
+  const noteReleaseTimerRef = useRef<number | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [liveLocationOverrides, setLiveLocationOverrides] = useState<Record<string, LiveLocationOverride>>({});
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remotePageLoading, setRemotePageLoading] = useState(false);
@@ -664,11 +677,19 @@ function App() {
     setItemContextMenu(null);
     setTagEditor(false);
     setMobileDetailOpen(false);
+    setConfirmRequest(null);
     document.documentElement.dataset.theme = stored.theme;
   }, [avatar.id]);
 
   useEffect(() => {
-    if (mobileDetailOpen) mobileDetailCloseRef.current?.focus();
+    if (!mobileDetailOpen) return;
+    mobileDetailCloseRef.current?.focus();
+    // Above this width the panel is part of the page again, not a dialog.
+    const narrow = window.matchMedia(NARROW_DETAIL_QUERY);
+    const closeWhenWide = () => { if (!narrow.matches) setMobileDetailOpen(false); };
+    narrow.addEventListener('change', closeWhenWide);
+    closeWhenWide();
+    return () => narrow.removeEventListener('change', closeWhenWide);
   }, [mobileDetailOpen]);
 
   useEffect(() => {
@@ -856,57 +877,84 @@ function App() {
     setFolderItemsLoadingMore(false);
   }, [avatar.id, page, selectedFolderId]);
 
+  const searchNotes = noteFreeze?.avatarId === avatar.id ? noteFreeze.notes : prefs.itemNotes;
+  const searchNoteIds = useMemo(() => matchingNoteIds(searchNotes, query), [searchNotes, query]);
+  // Effect keys by value: unrelated preference edits must not restart a search.
+  const viewedCollectionKey = page === 'collections' && collectionView
+    ? prefs.collections.find((board) => board.id === collectionView)?.itemIds.join('\n') ?? ''
+    : '';
+  const remoteNoteKey = page === 'collections' ? '' : searchNoteIds.join('\n');
+
   useEffect(() => {
     remoteRequestVersionRef.current += 1;
     remotePageTokenRef.current = null;
     setRemotePageLoading(false);
+    setRemoteError('');
     if (avatar.id === 'sample-avatar' || page === 'home' || page === 'settings' || page === 'folders' || page === 'empty-folders'
       || (page === 'collections' && !collectionView)) {
       setRemoteLoading(false);
       return;
     }
-    if (page === 'collections' && prefsLoadedFor !== avatar.id) return;
+    // Notes and collection ids must belong to this avatar.
+    if (prefsLoadedFor !== avatar.id) return;
     let cancelled = false;
     setRemoteLoading(true);
-    setRemoteError('');
     const timer = window.setTimeout(() => {
       const searchKind = kind === 'Any type' ? null : kind;
       const clueFilter = page === 'review' ? candidateFilter : null;
       const collectionItems = page === 'collections' && collectionView
         ? prefs.collections.find((board) => board.id === collectionView)?.itemIds ?? []
         : null;
-      const request = collectionItems
-        ? invoke<any[]>('get_collection_items', { avatarId: avatar.id, itemIds: collectionItems })
-            .then((items) => ({ items, hasMore: false }))
-        : invoke<{ items: any[]; hasMore: boolean }>('search_inventory_page', {
+      const noteItemIds = collectionItems ? [] : searchNoteIds;
+      // A refresh of the same view (tag or note edit) reloads as many rows as
+      // were showing, so the list, selection and scroll stay where they were.
+      const shown = remoteDataRef.current;
+      const depth = shown && shown.avatarId === avatar.id && shown.query === query && shown.kind === searchKind
+        && shown.page === page && shown.candidateFilter === candidateFilter && shown.collectionView === collectionView
+        && shown.sortMode === sortMode && shown.snapshotRevision === snapshotRevision ? shown.items.length : 0;
+      const readPages = async () => {
+        const items: any[] = [];
+        let hasMore = false;
+        do {
+          const result = await invoke<{ items: any[]; hasMore: boolean }>('search_inventory_page', {
             avatarId: avatar.id,
             query,
+            ...(noteItemIds.length ? { noteItemIds } : {}),
             kind: searchKind,
             candidateFilter: clueFilter,
             recentOnly: page === 'new',
             sort: sortMode,
-            offset: 0,
+            offset: items.length,
             limit: INVENTORY_PAGE_SIZE,
           });
+          items.push(...result.items);
+          hasMore = result.hasMore && result.items.length > 0;
+        } while (!cancelled && hasMore && items.length < depth);
+        return { items, hasMore };
+      };
+      const request = collectionItems
+        ? invoke<any[]>('get_collection_items', { avatarId: avatar.id, itemIds: collectionItems })
+            .then((items) => ({ items, hasMore: false }))
+        : readPages();
       request
         .then((result) => {
           if (cancelled) return;
-          setRemoteData({ avatarId: avatar.id, query, kind: searchKind, page, candidateFilter, collectionView, sortMode, snapshotRevision, items: result.items.map(fromLocalIndex), hasMore: result.hasMore });
+          setRemoteData({ avatarId: avatar.id, query, kind: searchKind, page, candidateFilter, collectionView, sortMode, snapshotRevision, noteItemIds, items: result.items.map(fromLocalIndex), hasMore: result.hasMore });
           setRemoteLoading(false);
         })
         .catch((error) => { if (!cancelled) { setRemoteData((current) => current?.avatarId === avatar.id ? null : current); setRemoteError(String(error)); setRemoteLoading(false); } });
     }, 140);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [avatar.id, candidateFilter, collectionView, desktop, kind, page, prefs.collections, prefsLoadedFor, query, sortMode, snapshotRevision, tagSearchRevision]);
+  }, [avatar.id, candidateFilter, collectionView, desktop, kind, page, viewedCollectionKey, remoteNoteKey, prefsLoadedFor, query, sortMode, snapshotRevision, tagSearchRevision]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const dialogOpen = helpOpen || saveSearchOpen || collectionOpen || newCollectionDialogOpen || moveDialogOpen || mobileDetailOpen || Boolean(itemContextMenu);
+      const dialogOpen = Boolean(confirmRequest) || helpOpen || saveSearchOpen || collectionOpen || newCollectionDialogOpen || moveDialogOpen || mobileDetailOpen || Boolean(itemContextMenu);
       if (cacheDialogOpen || profileRestore || updateInstalling) return;
       if (!dialogOpen && ((event.key === '/' && !isTyping(event.target)) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k'))) {
         event.preventDefault();
-        if (page === 'empty-folders' || page === 'home') {
-          setPage('find');
+        if (page === 'empty-folders' || page === 'home' || page === 'settings' || page === 'review' || page === 'collections') {
+          navigateToPage('find');
           window.requestAnimationFrame(() => searchRef.current?.focus());
         } else {
           (page === 'folders' ? document.querySelector<HTMLInputElement>('.folder-search input') : searchRef.current)?.focus();
@@ -921,11 +969,11 @@ function App() {
         else if (newCollectionDialogOpen) setNewCollectionDialogOpen(false);
         else if (collectionOpen) setCollectionOpen(false);
         else if (moveDialogOpen) setMoveDialogOpen(false);
-        else if (mobileDetailOpen) closeMobileDetail();
-        else if (sortMenu) setSortMenu(false);
-        else if (kindMenu) setKindMenu(false);
-        else if (avatarMenu) { setAvatarMenu(false); setAvatarLabelEditorOpen(false); }
+        else if (sortMenu) { setSortMenu(false); focusTrigger('.sort-button'); }
+        else if (kindMenu) { setKindMenu(false); focusTrigger('.filter-button'); }
+        else if (avatarMenu) { setAvatarMenu(false); setAvatarLabelEditorOpen(false); focusTrigger('.avatar-switcher'); }
         else if (tagEditor) setTagEditor(false);
+        else if (mobileDetailOpen) closeMobileDetail();
         else if (page === 'folders' && document.activeElement === document.querySelector('.folder-search input')) {
           setFolderSearch('');
           (document.activeElement as HTMLElement).blur();
@@ -937,7 +985,7 @@ function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [avatarMenu, cacheDialogOpen, collectionOpen, helpOpen, itemContextMenu, kindMenu, mobileDetailOpen, moveDialogOpen, newCollectionDialogOpen, page, profileRestore, saveSearchOpen, sortMenu, tagEditor, updateInstalling]);
+  }, [avatarMenu, cacheDialogOpen, collectionOpen, confirmRequest, helpOpen, itemContextMenu, kindMenu, mobileDetailOpen, moveDialogOpen, newCollectionDialogOpen, page, profileRestore, saveSearchOpen, sortMenu, tagEditor, updateInstalling]);
 
   useEffect(() => {
     if (!itemContextMenu) return;
@@ -1002,7 +1050,7 @@ function App() {
 
   const visibleItems = useMemo(() => {
     let items = avatar.id === 'sample-avatar' || (page === 'collections' && collectionView)
-      ? searchItems(effectiveCatalog, query, { kind }) .map((hit) => hit.item)
+      ? searchItems(effectiveCatalog, query, { kind, noteItemIds: new Set(searchNoteIds) }).map((hit) => hit.item)
       : effectiveCatalog;
     if (page === 'new' && avatar.id === 'sample-avatar') {
       const now = Date.now();
@@ -1033,7 +1081,7 @@ function App() {
       });
     }
     return items;
-  }, [avatar.id, candidateFilter, collectionView, effectiveCatalog, kind, page, prefs.collections, query, sortMode]);
+  }, [avatar.id, candidateFilter, collectionView, effectiveCatalog, kind, page, prefs.collections, query, searchNoteIds, sortMode]);
 
   const folderCatalog = useMemo(
     () => avatar.id === 'sample-avatar'
@@ -1083,6 +1131,17 @@ function App() {
     ? folderViewItems.find((item) => item.id === selectedId) ?? folderViewItems[0] ?? null
     : visibleItems.find((item) => item.id === selectedId) ?? visibleItems[0] ?? null;
   useEffect(() => { setTagEditor(false); setTagDraft(''); setCollectionOpen(false); }, [avatar.id, selected?.id]);
+  function holdNoteSearch() {
+    if (noteReleaseTimerRef.current !== null) window.clearTimeout(noteReleaseTimerRef.current);
+    noteReleaseTimerRef.current = null;
+    setNoteFreeze((current) => current?.avatarId === avatar.id ? current : { avatarId: avatar.id, notes: prefs.itemNotes });
+  }
+  function releaseNoteSearch(delay: number) {
+    if (noteReleaseTimerRef.current !== null) window.clearTimeout(noteReleaseTimerRef.current);
+    noteReleaseTimerRef.current = window.setTimeout(() => { noteReleaseTimerRef.current = null; setNoteFreeze(null); }, delay);
+  }
+  // A removed or re-targeted note field may never report that it lost focus.
+  useEffect(() => { releaseNoteSearch(0); }, [avatar.id, page, selected?.id]);
   activeItemPhotoKeyRef.current = selected ? itemImageKey(avatar.id, selected.id) : null;
   const selectedImageUrl = selectedImage?.key === activeItemPhotoKeyRef.current ? selectedImage.url : null;
   const selectedThumbnailUrl = selectedThumbnail?.key === activeItemPhotoKeyRef.current ? selectedThumbnail.url : null;
@@ -1469,7 +1528,7 @@ function App() {
   const selectInventoryItem = useCallback((item: InventoryItem) => {
     setSelectedId(item.id);
     setTagEditor(false);
-    if (window.matchMedia('(max-width: 900px)').matches) setMobileDetailOpen(true);
+    if (window.matchMedia(NARROW_DETAIL_QUERY).matches) setMobileDetailOpen(true);
   }, []);
 
   const openItemContextMenu = useCallback((item: InventoryItem, event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -1617,13 +1676,13 @@ function App() {
     profileRestoreBusyRef.current = true;
     setProfileBusy(true);
     try {
-      const oldStorage = collectProfileStorage(localStorage);
+      const oldStorage = snapshotProfileStorage(localStorage);
       const oldImages = await listLocalImages();
       const restoredImages = backup.images.map((image) => ({ key: image.key, image: decodeProfileImage(image) }));
       replaceProfileStorage(localStorage, backup.localStorage);
       try {
         await replaceLocalImages(restoredImages);
-        if (desktop) await invoke('replace_profile_tags', { profiles: avatarTagsFromBackup(backup) });
+        if (desktop) await invoke('replace_profile_tags', { profiles: avatarTagsFromBackup(backup, oldStorage) });
       } catch (error) {
         const recoveryFailures: string[] = [];
         try { replaceProfileStorage(localStorage, oldStorage); }
@@ -1666,6 +1725,7 @@ function App() {
       const result = await invoke<{ items: any[]; hasMore: boolean }>('search_inventory_page', {
         avatarId: avatar.id,
         query,
+        ...(remoteData.noteItemIds.length ? { noteItemIds: remoteData.noteItemIds } : {}),
         kind: kind === 'Any type' ? null : kind,
         candidateFilter: page === 'review' ? candidateFilter : null,
         recentOnly: page === 'new',
@@ -1888,9 +1948,26 @@ function App() {
 
   function clearProtectionMarks() {
     if (!prefs.protectedItemIds.length && !prefs.protectedFolderIds.length) return;
-    if (!window.confirm('Remove all local keep-safe marks for this avatar? Inventory will not change.')) return;
-    setPrefs((current) => ({ ...current, protectedItemIds: [], protectedFolderIds: [] }));
-    pushToast('Local keep-safe marks cleared. Inventory was not changed.');
+    setConfirmRequest({
+      title: 'Clear keep-safe marks?',
+      body: 'Remove all local keep-safe marks for this avatar? Inventory will not change.',
+      confirmLabel: 'Clear marks',
+      onConfirm: () => {
+        setPrefs((current) => ({ ...current, protectedItemIds: [], protectedFolderIds: [] }));
+        pushToast('Local keep-safe marks cleared. Inventory was not changed.');
+      },
+    });
+  }
+
+  function requestDeleteCollection(collectionId: string) {
+    const board = prefs.collections.find((entry) => entry.id === collectionId);
+    if (!board) return;
+    setConfirmRequest({
+      title: 'Delete this collection?',
+      body: `Delete “${board.name}” and its local cover image? Inventory items will not change.`,
+      confirmLabel: 'Delete collection',
+      onConfirm: () => void deleteCollection(collectionId),
+    });
   }
 
   function openCreateCollectionDialog() {
@@ -1996,9 +2073,7 @@ function App() {
     const key = itemImageKey(avatar.id, selected.id);
     const thumbnailUrl = selectedThumbnailUrl;
     await changeLocalPhoto(key, async () => {
-      const response = await fetch(thumbnailUrl);
-      if (!response.ok) throw new Error('Could not read this local preview.');
-      await saveLocalImage(key, await response.blob());
+      await saveLocalImage(key, dataUrlToBlob(thumbnailUrl));
     }, `Firestorm preview saved for ${selected.name}.`);
   }
 
@@ -2158,7 +2233,7 @@ function App() {
           {prefsSaveError && <div className="local-save-banner" role="alert"><CircleAlert size={17} /><div><b>Local changes need saving</b><p>{prefsSaveError}</p></div><button className="quiet-button" onClick={() => setPrefs((current) => ({ ...current }))}>Retry save</button><button className="primary-action" disabled={profileBusy || photoBusy} onClick={() => void exportProfile()}>Export profile</button></div>}
           {snapshotRefreshNeededFor === avatar.id && <div className="review-banner snapshot-refresh-banner"><RefreshCw size={15} /><span>Firestorm confirmed a live move and Shelfmark updated the item’s folder trail. Other snapshot data may stay unchanged until Firestorm saves its cache; close all viewer windows, then refresh.</span><button className="quiet-button" onClick={() => void refreshAvatarSnapshot()} disabled={snapshotRefreshBusy || busy}>{snapshotRefreshBusy ? 'Refreshing…' : 'Refresh snapshot'}</button></div>}
           {page === 'home' ? <HomePage desktop={desktop} avatar={avatar} viewerSnapshot={viewerSnapshotFor(avatars, stockLeapStatus.avatarId)} stockLeapStatus={stockLeapStatus} stockLeapAvatarLabel={stockLeapAvatarLabel} stockLeapBusy={stockLeapBusy} viewerLaunchError={viewerLaunchError} onStartStockLeap={() => void startStockFirestormLeap()} onStartFirestormMini={() => void startStockFirestormLeap(true)} windowsDesktop={windowsDesktop} onImport={() => void importCache()} onSelectViewerSnapshot={switchToViewerSnapshot} onNavigate={navigateToPage} /> : page === 'settings' ? <SettingsPage desktop={desktop} avatar={avatar} summary={importSummary} stockLeapStatus={stockLeapStatus} stockLeapAvatarLabel={stockLeapAvatarLabel} stockLeapBusy={stockLeapBusy} stockLeapApiBusy={stockLeapApiBusy} stockLeapApiDescription={stockLeapApiDescription} stockLeapViewName={stockLeapViewName} stockLeapViewBusy={stockLeapViewBusy} stockLeapViewInspection={stockLeapViewInspection} onStockLeapViewNameChange={setStockLeapViewName} onInspectStockLeapView={() => void inspectStockFirestormInventoryView()} onDescribeStockLeapApi={(api) => void describeStockFirestormLeapApi(api)} onStartStockLeap={() => void startStockFirestormLeap()} onInspectStockLeap={() => void inspectStockFirestormLeap()} onScanStockLeapInventoryUi={() => void scanStockFirestormInventoryUi()} onImport={() => void importCache()} onHelp={() => setHelpOpen(true)} updateAvailable={pendingUpdate !== null} updateVersion={pendingUpdate?.version ?? null} updateStatus={updateStatus} updateBusy={updateBusy} onCheckUpdates={() => void checkForUpdates()} onInstallUpdate={() => void installAvailableUpdate()} profileBusy={profileBusy} onExportProfile={() => void exportProfile()} onImportProfile={() => profileBackupInputRef.current?.click()} protectedItemCount={prefs.protectedItemIds.length} protectedFolderCount={prefs.protectedFolderIds.length} onClearProtection={clearProtectionMarks} /> : page === 'collections' && !collectionView ? (
-            <CollectionsPage mediaBusy={photoBusy || profileBusy} collections={prefs.collections} items={effectiveCatalog} coverUrls={collectionCoverUrls} canCreate={prefs.collections.length < 1000} onOpen={(id) => setCollectionView(id)} onCreate={openCreateCollectionDialog} onAddCover={addCover} onDelete={deleteCollection} />
+            <CollectionsPage mediaBusy={photoBusy || profileBusy} collections={prefs.collections} items={effectiveCatalog} coverUrls={collectionCoverUrls} canCreate={prefs.collections.length < 1000} onOpen={(id) => setCollectionView(id)} onCreate={openCreateCollectionDialog} onAddCover={addCover} onDelete={requestDeleteCollection} />
           ) : (
             <>
               <section className="page-heading">
@@ -2175,10 +2250,10 @@ function App() {
               {page === 'empty-folders' && <div className="review-banner empty-folder-banner"><FolderOpen size={16} /><span>A partial cache can make folders look empty. Review each path in Firestorm before making changes; this view never deletes or moves anything.</span></div>}
 
               {page !== 'collections' && page !== 'review' && page !== 'folders' && page !== 'empty-folders' && <section className="search-row" aria-label="Search inventory">
-                  <div className="search-input-wrap"><Search size={19} /><input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search names, descriptions, folders or your tags" aria-label="Search inventory names, descriptions, folders or tags" /><kbd>{searchShortcut}</kbd>{query && <button className="clear-search" aria-label="Clear search" onClick={() => setQuery('')}><X size={15} /></button>}</div>
+                  <div className="search-input-wrap"><Search size={19} /><input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search names, notes, tags, folders or descriptions" aria-label="Search inventory names, notes, tags, folders or descriptions" /><kbd>{searchShortcut}</kbd>{query && <button className="clear-search" aria-label="Clear search" onClick={() => setQuery('')}><X size={15} /></button>}</div>
                 <div className="filter-wrap">
                   <button className={`filter-button ${kind !== 'Any type' ? 'filter-active' : ''}`} onClick={() => setKindMenu(!kindMenu)} aria-expanded={kindMenu} aria-haspopup="menu" aria-label={`Item type: ${kind}`}><span>{kind}</span><ChevronDown size={14} /></button>
-                  {kindMenu && <div className="kind-menu popover" role="menu" aria-label="Filter by item type">{KIND_OPTIONS.map((option) => <button key={option} role="menuitemradio" aria-checked={kind === option} className={kind === option ? 'chosen' : ''} onClick={() => { setKind(option); setKindMenu(false); }}>{option}</button>)}</div>}
+                  {kindMenu && <div className="kind-menu popover" role="menu" aria-label="Filter by item type">{KIND_OPTIONS.map((option) => <button key={option} role="menuitemradio" aria-checked={kind === option} className={kind === option ? 'chosen' : ''} onClick={() => { setKind(option); setKindMenu(false); focusTrigger('.filter-button'); }}>{option}</button>)}</div>}
                 </div>
                 <button className="save-search-button" onClick={() => setSaveSearchOpen(true)}><Bookmark size={15} /><span>Save search</span></button>
               </section>}
@@ -2245,7 +2320,7 @@ function App() {
                   onLoadMore={() => void loadMoreEmptyFolders()}
                   onOpenFolder={(id) => { setPage('folders'); setSelectedFolderId(id); setFolderSearch(''); setSelectedId(''); setMobileDetailOpen(false); }}
                 /> : <div className="results-panel">
-                  <div className="results-head"><div><span className="section-kicker">{page === 'review' ? 'CANDIDATE MATCHES' : page === 'new' ? 'LATEST DATED ITEMS' : page === 'collections' ? 'SAVED ITEMS' : 'MATCHING ITEMS'}</span><small>{avatar.id === 'sample-avatar' ? `Sample · ${visibleItems.length} shown` : `Snapshot · ${visibleItems.length} shown${remoteMatchesView && remoteData?.hasMore ? ' · more available' : ''}`}</small></div>{!(page === 'collections' && collectionView) && <div className="sort-wrap"><button className="sort-button" aria-expanded={sortMenu} aria-haspopup="menu" aria-label={`Sort results: ${sortMode}`} onClick={() => setSortMenu(!sortMenu)}><ArrowDownWideNarrow size={14} /> {sortMode}<ChevronDown size={12} /></button>{sortMenu && <div className="sort-menu popover" role="menu" aria-label="Sort results">{SORT_MODES.map((mode) => <button key={mode} role="menuitemradio" aria-checked={sortMode === mode} className={sortMode === mode ? 'chosen' : ''} onClick={() => { setSortMode(mode); setSortMenu(false); }}>{mode}</button>)}</div>}</div>}</div>
+                  <div className="results-head"><div><span className="section-kicker">{page === 'review' ? 'CANDIDATE MATCHES' : page === 'new' ? 'LATEST DATED ITEMS' : page === 'collections' ? 'SAVED ITEMS' : 'MATCHING ITEMS'}</span><small>{avatar.id === 'sample-avatar' ? `Sample · ${visibleItems.length} shown` : `Snapshot · ${visibleItems.length} shown${remoteMatchesView && remoteData?.hasMore ? ' · more available' : ''}`}</small></div>{!(page === 'collections' && collectionView) && <div className="sort-wrap"><button className="sort-button" aria-expanded={sortMenu} aria-haspopup="menu" aria-label={`Sort results: ${sortMode}`} onClick={() => setSortMenu(!sortMenu)}><ArrowDownWideNarrow size={14} /> {sortMode}<ChevronDown size={12} /></button>{sortMenu && <div className="sort-menu popover" role="menu" aria-label="Sort results">{SORT_MODES.map((mode) => <button key={mode} role="menuitemradio" aria-checked={sortMode === mode} className={sortMode === mode ? 'chosen' : ''} onClick={() => { setSortMode(mode); setSortMenu(false); focusTrigger('.sort-button'); }}>{mode}</button>)}</div>}</div>}</div>
                   {remoteViewLoading ? <div className="empty-results loading-results"><span className="spinner local-spinner" /><b>{remoteData?.avatarId === avatar.id ? 'Searching this local snapshot…' : 'Opening this local snapshot…'}</b><p>Results stay on this device and separate from the other avatars in Shelfmark.</p></div> : visibleItems.length ? <div className="item-table" role="listbox" aria-label="Inventory results" onKeyDown={moveListboxFocus}>
                     <div className="table-labels" aria-hidden="true"><span>ITEM</span><span>FOLDER TRAIL</span><span>IN CACHE</span></div>
                   {visibleItems.map((item) => {
@@ -2317,7 +2392,7 @@ function App() {
                     </div>
 
                     {tagSyncErrors[`${avatar.id}\u0000${selected.id}`] && <p className="tag-sync-error" role="alert">{tagSyncErrors[`${avatar.id}\u0000${selected.id}`]}</p>}
-                    <div className="detail-section personal-note-section"><div className="personal-image-heading"><span className="detail-label">YOUR NOTE</span><small>Saved on this device</small></div><textarea maxLength={5000} aria-label={`Your private note for ${selected.name}`} value={prefs.itemNotes[selected.id] ?? ''} onChange={(event) => setPrefs((current) => ({ ...current, itemNotes: { ...current.itemNotes, [selected.id]: event.target.value } }))} placeholder="Fit notes, source, or pieces to pair with…" /></div>
+                    <div className="detail-section personal-note-section"><div className="personal-image-heading"><span className="detail-label">YOUR NOTE</span><small>Saved on this device</small></div><textarea maxLength={5000} onFocus={holdNoteSearch} onBlur={() => releaseNoteSearch(NOTE_SEARCH_RELEASE_MS)} aria-label={`Your private note for ${selected.name}`} value={prefs.itemNotes[selected.id] ?? ''} onChange={(event) => setPrefs((current) => ({ ...current, itemNotes: { ...current.itemNotes, [selected.id]: event.target.value } }))} placeholder="Fit notes, source, or pieces to pair with…" /></div>
 
                     <div className="detail-section"><span className="detail-label">QUICK NOTES</span><div className="meta-list">
                       <div><span>Creator</span><b>{selected.creatorId ? `UUID · ${selected.creatorId}` : 'Not in snapshot'}</b></div>
@@ -2390,6 +2465,11 @@ function App() {
         <div className="modal-actions"><button type="button" className="quiet-button" onClick={() => setNewCollectionDialogOpen(false)}>Cancel</button><button className="primary-action" type="submit" disabled={!collectionDraft.trim() || prefs.collections.length >= 1000}>Create collection</button></div>
       </FormDialog>}
 
+      {confirmRequest && <FormDialog titleId="confirm-title" eyebrow="PLEASE CONFIRM" title={confirmRequest.title} onClose={() => setConfirmRequest(null)} onSubmit={() => { confirmRequest.onConfirm(); setConfirmRequest(null); }}>
+        <p>{confirmRequest.body}</p>
+        <div className="modal-actions"><button type="button" className="quiet-button" onClick={() => setConfirmRequest(null)}>Cancel</button><button type="submit" className="primary-action">{confirmRequest.confirmLabel}</button></div>
+      </FormDialog>}
+
       {cacheDialogOpen && <CacheDiscoveryDialog avatarLabels={avatarLabels} avatarNames={firestormAvatarNames} candidates={cacheCandidates} viewerRunning={firestormRunning} cacheDirectories={firestormCacheDirectories} auroraNotice={auroraNotice} selectedCandidate={selectedCacheCandidate} discoveryBusy={cacheDiscoveryBusy} importing={busy} progress={importProgress} cancellationPending={importCancellationPending} error={cacheDialogError} onClose={closeCacheChooser} onSelect={(candidate) => { selectedCacheCandidateRef.current = candidate; setSelectedCacheCandidate(candidate); }} onImportSelected={(candidate, label) => void importCachePath(candidate.path, label)} onCancelImport={() => void cancelInventoryImport()} onBrowse={() => void browseForCache()} onRefresh={() => void refreshCacheDiscovery()} />}
       {helpOpen && <GuideDialog desktop={desktop} onClose={() => { setHelpOpen(false); window.requestAnimationFrame(() => helpTriggerRef.current?.focus()); }} onImport={() => { setHelpOpen(false); void importCache(); }} />}
       <input ref={profileBackupInputRef} className="profile-backup-input" type="file" accept=".json,application/json" onChange={(event) => void readProfileFile(event)} aria-label="Choose a Shelfmark profile file" />
@@ -2415,6 +2495,11 @@ function FormDialog({ titleId, eyebrow, title, onClose, onSubmit, children }: {
       {children}
     </form>
   </div>;
+}
+
+// Closing a popover removes the focused option; hand focus back to its button.
+function focusTrigger(selector: string) {
+  document.querySelector<HTMLButtonElement>(selector)?.focus();
 }
 
 // Result lists use listbox semantics, so arrow keys, Home and End move between rows.
@@ -2558,7 +2643,7 @@ function CollectionsPage({
           {coverUrls[board.id] || board.cover ? <img src={coverUrls[board.id] ?? board.cover} alt="User supplied collection cover" /> : <><span className="cover-mark">{coverItem ? <ItemIcon kind={coverItem.kind} /> : <Layers3 size={18} />}</span><i /><i /><i /></>}
         </button>
         <button className="collection-copy" onClick={() => onOpen(board.id)}><b>{board.name}</b><span>{board.itemIds.length} saved {board.itemIds.length === 1 ? 'item' : 'items'}<i />Private to this device</span></button>
-        <div className="collection-row-actions"><label className="image-add-button"><ImagePlus size={15} /><span>Add cover image</span><input disabled={mediaBusy} type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => onAddCover(event, board.id)} /></label><button disabled={mediaBusy} className="delete-collection" title={`Delete ${board.name}`} aria-label={`Delete ${board.name}`} onClick={() => { if (window.confirm(`Delete “${board.name}” and its local cover image? Inventory items will not change.`)) onDelete(board.id); }}><X size={14} /></button></div>
+        <div className="collection-row-actions"><label className="image-add-button"><ImagePlus size={15} /><span>Add cover image</span><input disabled={mediaBusy} type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => onAddCover(event, board.id)} /></label><button disabled={mediaBusy} className="delete-collection" title={`Delete ${board.name}`} aria-label={`Delete ${board.name}`} onClick={() => onDelete(board.id)}><X size={14} /></button></div>
       </article>;
     })}{collections.length === 0 && <div className="empty-collections"><div className="empty-mark"><Layers3 size={19} /></div><b>Your collections start here.</b><p>Keep a small outfit shortlist, a set of home finds, or anything you want to rediscover. Collections never move inventory.</p><button className="primary-action" onClick={onCreate} disabled={!canCreate}><Plus size={14} /> Create a collection</button></div>}</div>
     <div className={`collections-note ${collections.length === 0 ? 'is-empty' : ''}`}><ImagePlus size={15} /><span>Photos are resized and saved on this device. They are never uploaded.</span></div>
@@ -2834,7 +2919,7 @@ function GuideDialog({ desktop, onClose, onImport }: { desktop: boolean; onClose
       <div className="guide-heading"><div><span className="eyebrow">A SHORT FIELD GUIDE</span><h2 id="guide-title">Find the thing you half remember.</h2><p>{desktop ? 'Search a local Firestorm snapshot, then use Firestorm for inventory changes.' : 'Explore a fictional sample catalogue. The browser preview cannot see Firestorm or change live inventory.'}</p></div><button ref={closeButtonRef} className="icon-button" aria-label="Close guide" onClick={onClose}><X size={17} /></button></div>
       <div className="guide-steps">
         <article><span className="guide-number">01</span><div><h3>{desktop ? 'Choose a viewer snapshot' : 'Explore the sample first'}</h3><p>{desktop ? 'Open Import inventory cache, choose a detected Firestorm or Aurora Viewer snapshot (or browse to one), give it an optional local name, and confirm. Shelfmark reads the selected cache only after you confirm.' : 'The browser preview uses fictional inventory. It cannot read files from Firestorm; use the desktop app to import a local snapshot.'}</p></div></article>
-        <article><span className="guide-number">02</span><div><h3>Search, or browse the folder tree</h3><p>Find items by name, path, description, or your tags. Open Folders to follow the cache hierarchy with breadcrumbs, then choose an item to inspect it. The desktop app can select a snapshot entry in the registered viewer when the matching avatar and grid are logged in. Use / or Ctrl/⌘ K to focus the active search.</p></div></article>
+        <article><span className="guide-number">02</span><div><h3>Search, or browse the folder tree</h3><p>Find items by name, path, description, your tags, or your notes. Open Folders to follow the cache hierarchy with breadcrumbs, then choose an item to inspect it. The desktop app can select a snapshot entry in the registered viewer when the matching avatar and grid are logged in. Use / or Ctrl/⌘ K to focus the active search.</p></div></article>
         <article><span className="guide-number">03</span><div><h3>Add your own context</h3><p>Add personal tags and notes, save items into collections, and choose reference photos or collection covers. Images stay in this app profile on this device; Shelfmark never uploads them.</p></div></article>
         <article><span className="guide-number">04</span><div><h3>{desktop ? 'Send items to Trash on Windows' : 'Use the desktop app for live inventory'}</h3><p>{desktop ? 'Install Firestorm Mini from its experimental GitHub release, then close all Firestorm windows. From Home, launch Firestorm Mini and choose its installed executable, then select the matching Second Life snapshot. Keep All Items open and clear the inventory search. Choose Move to Trash for one item and confirm it in Firestorm; Shelfmark checks the live location. This open build has no sound or voice. Close the viewer and refresh the saved snapshot afterward. Live Trash is not available on macOS or Linux.' : 'A browser cannot open Firestorm or read its cache. It stays on fictional sample data; use the installed desktop app to import a local snapshot. The experimental Firestorm Mini bridge is Windows-only.'}</p></div></article>
       </div>

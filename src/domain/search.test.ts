@@ -22,6 +22,13 @@ describe('catalogue search', () => {
     expect(searchItems(items, 'jackte').map((hit) => hit.item.id)).toContain('1');
   });
 
+  it('includes items matched only by a private note, within the type filter', () => {
+    const noteItemIds = new Set(['3']);
+    expect(searchItems(items, 'zebra', { noteItemIds })).toEqual([{ item: items[2], match: 'Note', score: 1 }]);
+    expect(searchItems(items, 'zebra', { noteItemIds, kind: 'Clothing' })).toEqual([]);
+    expect(searchItems(items, 'demo', { noteItemIds })[0]?.match).toBe('Name');
+  });
+
   it('keeps candidate reasons explicit and text-based', () => {
     expect(candidateReason(items[2])?.reason).toContain('only a text match');
     expect(candidateReason(items[0])).toBeNull();
