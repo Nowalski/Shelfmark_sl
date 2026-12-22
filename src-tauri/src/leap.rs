@@ -1237,6 +1237,12 @@ pub fn run_child(args: &[OsString]) -> Result<(), String> {
     run_helper(io::stdin(), &mut io::stdout().lock(), address, token)
 }
 
+/// What the helper's main loop waits for.
+enum HelperInput {
+    App(io::Result<Option<String>>),
+    ViewerGone,
+}
+
 /// Relay requests between Shelfmark's local socket and the viewer's LEAP pipes
 /// until either side goes away.
 fn run_helper(
@@ -1289,6 +1295,8 @@ fn run_helper(
         .map_err(|error| format!("Could not configure the local LEAP session: {error}"))?;
     leap_log!("Shelfmark LEAP helper: local Shelfmark connection accepted.");
 
+    let (input_tx, input_rx) = mpsc::channel();
+    let viewer_gone = input_tx.clone();
     let (viewer_tx, viewer_rx) = mpsc::channel::<Result<Llsd, String>>();
     thread::spawn(move || {
         loop {
@@ -1324,18 +1332,31 @@ fn run_helper(
                 break;
             }
         }
-        // The viewer is gone or its stream is unusable. Close the local socket
-        // too: the main loop is normally blocked reading it, and would keep
-        // Shelfmark "connected" to a viewer that can no longer answer.
+        // The viewer is gone or its stream is unusable. Tell Shelfmark, which
+        // would otherwise stay "connected" to a viewer that cannot answer, and
+        // stop the main loop.
         let _ = stream.shutdown(Shutdown::Both);
+        let _ = viewer_gone.send(HelperInput::ViewerGone);
     });
 
+    // Read the socket on its own thread: on Windows, shutting a socket down
+    // does not wake a read that is already waiting on it.
     let mut app_reader = app_reader;
+    thread::spawn(move || loop {
+        let line = read_bounded_line(&mut app_reader, MAX_LOCAL_JSON_LINE);
+        let finished = !matches!(line, Ok(Some(_)));
+        if input_tx.send(HelperInput::App(line)).is_err() || finished {
+            break;
+        }
+    });
+
     loop {
-        let Some(line) = read_bounded_line(&mut app_reader, MAX_LOCAL_JSON_LINE)
-            .map_err(|error| format!("Lost Shelfmark's local LEAP connection: {error}"))?
-        else {
-            return Ok(());
+        let line = match input_rx.recv() {
+            Ok(HelperInput::App(Ok(Some(line)))) => line,
+            Ok(HelperInput::App(Err(error))) => {
+                return Err(format!("Lost Shelfmark's local LEAP connection: {error}"))
+            }
+            Ok(HelperInput::App(Ok(None)) | HelperInput::ViewerGone) | Err(_) => return Ok(()),
         };
         let request: JsonValue = serde_json::from_str(&line)
             .map_err(|error| format!("Invalid local LEAP request: {error}"))?;
