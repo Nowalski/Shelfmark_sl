@@ -466,9 +466,9 @@ pub fn list_avatars(app: &AppHandle) -> Result<Vec<AvatarSummary>, String> {
         .map_err(db_error)?;
     let mut avatars = avatars.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
     for avatar in &mut avatars {
-        avatar.candidate_counts = candidate_counts(&connection, &avatar.avatar_id)?;
-        avatar.recent_count = recent_item_count(&connection, &avatar.avatar_id)?;
-        avatar.empty_folder_count = empty_folder_count_in(&connection, &avatar.avatar_id)?;
+        avatar.candidate_counts = candidate_counts(connection, &avatar.avatar_id)?;
+        avatar.recent_count = recent_item_count(connection, &avatar.avatar_id)?;
+        avatar.empty_folder_count = empty_folder_count_in(connection, &avatar.avatar_id)?;
     }
     Ok(avatars)
 }
