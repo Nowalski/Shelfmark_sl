@@ -7,8 +7,11 @@ import { normalize } from './search';
  */
 export function matchingNoteIds(notes: Readonly<Record<string, string>>, query: string): string[] {
   const terms = normalize(query).split(' ').filter(Boolean);
-  if (!terms.length) return [];
+  // Symbols and emoji are not words, so they are looked up as literal text.
+  const literal = query.trim();
+  if (!literal) return [];
   return Object.entries(notes).flatMap(([id, note]) => {
+    if (!terms.length) return note.includes(literal) ? [id] : [];
     const words = normalize(note).split(' ');
     return terms.every((term) => words.some((word) => word.startsWith(term))) ? [id] : [];
   });

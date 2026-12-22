@@ -15,8 +15,12 @@ describe('matchingNoteIds', () => {
     expect(matchingNoteIds(notes, 'gift boots')).toEqual([]);
   });
 
-  it('returns nothing for a blank or punctuation-only query', () => {
+  it('returns nothing for a blank query', () => {
     expect(matchingNoteIds(notes, '  ')).toEqual([]);
+  });
+
+  it('matches symbols and emoji literally', () => {
+    expect(matchingNoteIds({ a: 'favourite ★', b: 'plain' }, '★')).toEqual(['a']);
     expect(matchingNoteIds(notes, '—!')).toEqual([]);
   });
 });
