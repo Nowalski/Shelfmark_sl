@@ -1,6 +1,7 @@
 use quick_xml::{escape::unescape, events::Event, Reader, XmlVersion};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
@@ -380,21 +381,27 @@ fn same_directory(left: &Path, right: &Path) -> bool {
 /// Firestorm persists the user-selected CacheLocation in its LLSD settings file.
 /// Read only this named string; the setting file can contain unrelated private preferences.
 fn configured_cache_directory() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let settings_file = PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("Firestorm_x64/user_settings/settings.xml");
-        let metadata = std::fs::metadata(&settings_file).ok()?;
-        if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-        let settings = std::fs::read_to_string(settings_file).ok()?;
-        llsd_string_setting(&settings, "CacheLocation").map(PathBuf::from)
+    let settings_file =
+        firestorm_settings_file(std::env::consts::OS, |name| std::env::var_os(name))?;
+    let metadata = std::fs::metadata(&settings_file).ok()?;
+    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+        return None;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
+    let settings = std::fs::read_to_string(settings_file).ok()?;
+    llsd_string_setting(&settings, "CacheLocation").map(PathBuf::from)
+}
+
+/// Where Firestorm keeps the user's settings (`LLDir::initAppDirs` on each
+/// platform). The OpenSim builds use the same folder.
+fn firestorm_settings_file(os: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let root = |name: &str| var(name).map(PathBuf::from);
+    let folder = match os {
+        "windows" => root("APPDATA")?.join("Firestorm_x64"),
+        "macos" => root("HOME")?.join("Library/Application Support/Firestorm"),
+        "linux" => root("HOME")?.join(".firestorm_x64"),
+        _ => return None,
+    };
+    Some(folder.join("user_settings").join("settings.xml"))
 }
 
 /// Read a string setting from a viewer LLSD settings file. Viewer `settings.xml`
@@ -552,7 +559,7 @@ fn discover_in(directories: Vec<PathBuf>) -> Vec<CacheCandidate> {
 pub fn inspect_cache_file(path: &str) -> Result<CacheCandidate, String> {
     let path = PathBuf::from(path);
     if !path.is_file() {
-        return Err("Choose a Firestorm inventory cache file.".into());
+        return Err("Choose a Firestorm or Aurora inventory cache file.".into());
     }
     if file_starts_with_aurora_magic(&path) {
         return crate::aurora::inspect_cache_file(&path);
@@ -590,29 +597,22 @@ fn file_starts_with_aurora_magic(path: &Path) -> bool {
 }
 
 fn default_cache_directories() -> Vec<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        return std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|path| vec![path.join("Firestorm_x64")])
-            .unwrap_or_default();
+    firestorm_default_caches(std::env::consts::OS, |name| std::env::var_os(name))
+}
+
+/// Firestorm's default cache folders. On Windows and macOS the OpenSim builds
+/// have their own (`LLDir::buildSLOSCacheDir`); on Linux both share one.
+fn firestorm_default_caches(os: &str, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    const FLAVOURS: [&str; 2] = ["Firestorm_x64", "FirestormOS_x64"];
+    let root = |name: &str| var(name).map(PathBuf::from);
+    let flavoured = |base: PathBuf| FLAVOURS.iter().map(|name| base.join(name)).collect();
+    match os {
+        "windows" => root("LOCALAPPDATA").map(flavoured),
+        "macos" => root("HOME").map(|home| flavoured(home.join("Library/Caches"))),
+        "linux" => root("HOME").map(|home| vec![home.join(".firestorm_x64/cache")]),
+        _ => None,
     }
-    #[cfg(target_os = "macos")]
-    {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|path| vec![path.join("Library/Caches/Firestorm_x64")])
-            .unwrap_or_default();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|path| vec![path.join(".firestorm_x64/cache")])
-            .unwrap_or_default();
-    }
-    #[allow(unreachable_code)]
-    Vec::new()
+    .unwrap_or_default()
 }
 
 /// Locate a normally installed Firestorm executable without scanning build trees.
@@ -672,10 +672,14 @@ fn cache_avatar_id(file_name: &str) -> Option<String> {
 
     let (owner, grid) = stem.split_once('.').unwrap_or((stem, "secondlife"));
     let owner = uuid::Uuid::parse_str(owner).ok()?.to_string();
-    if grid.is_empty()
-        || grid.len() > 64
-        || !grid.chars().all(|character| {
-            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+    // Other grids are identified by host name, so dots are expected
+    // (`login.example.org`, or `localhost_9000` for a port).
+    if grid.len() > 64
+        || grid.split('.').any(|label| {
+            label.is_empty()
+                || !label.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+                })
         })
     {
         return None;
@@ -856,6 +860,18 @@ mod tests {
             Some("20000000-0000-0000-0000-000000000002@grid_test".into())
         );
         assert_eq!(
+            cache_avatar_id("20000000-0000-0000-0000-000000000002.login.osgrid.org.inv.llsd.gz"),
+            Some("20000000-0000-0000-0000-000000000002@login.osgrid.org".into())
+        );
+        assert_eq!(
+            cache_avatar_id("20000000-0000-0000-0000-000000000002..inv"),
+            None
+        );
+        assert_eq!(
+            cache_avatar_id("20000000-0000-0000-0000-000000000002.a..b.inv"),
+            None
+        );
+        assert_eq!(
             cache_avatar_id("20000000-0000-0000-0000-000000000002.inv"),
             Some("20000000-0000-0000-0000-000000000002@secondlife".into())
         );
@@ -868,6 +884,43 @@ mod tests {
         assert_eq!(
             cache_avatar_id("20000000-0000-0000-0000-000000000002.bad%grid.inv"),
             None
+        );
+    }
+
+    #[test]
+    fn looks_in_both_firestorm_flavours_and_their_shared_settings_on_each_platform() {
+        let var = |name: &str| Some(std::ffi::OsString::from(format!("/{name}")));
+        let caches = |os| super::firestorm_default_caches(os, var);
+        let settings = |os| super::firestorm_settings_file(os, var).unwrap();
+        assert_eq!(
+            caches("windows"),
+            [
+                PathBuf::from("/LOCALAPPDATA/Firestorm_x64"),
+                PathBuf::from("/LOCALAPPDATA/FirestormOS_x64"),
+            ]
+        );
+        assert_eq!(
+            caches("macos"),
+            [
+                PathBuf::from("/HOME/Library/Caches/Firestorm_x64"),
+                PathBuf::from("/HOME/Library/Caches/FirestormOS_x64"),
+            ]
+        );
+        assert_eq!(
+            caches("linux"),
+            [PathBuf::from("/HOME/.firestorm_x64/cache")]
+        );
+        assert_eq!(
+            settings("windows"),
+            PathBuf::from("/APPDATA/Firestorm_x64/user_settings/settings.xml")
+        );
+        assert_eq!(
+            settings("macos"),
+            PathBuf::from("/HOME/Library/Application Support/Firestorm/user_settings/settings.xml")
+        );
+        assert_eq!(
+            settings("linux"),
+            PathBuf::from("/HOME/.firestorm_x64/user_settings/settings.xml")
         );
     }
 

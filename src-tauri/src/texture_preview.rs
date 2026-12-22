@@ -59,9 +59,17 @@ pub fn load_data_url(cache_dir: &Path, thumbnail_id: &str) -> Option<String> {
     if stamp(&fs::metadata(index_path).ok()?) != index_stamp {
         return None;
     }
-    let png = decode_png(&bytes)?;
+    jpeg2000_data_url(&bytes)
+}
+
+/// Decode a viewer's cached JPEG2000 texture into a small PNG data URL.
+pub(crate) fn jpeg2000_data_url(bytes: &[u8]) -> Option<String> {
+    let png = decode_png(bytes)?;
     Some(format!("data:image/png;base64,{}", STANDARD.encode(png)))
 }
+
+/// Largest encoded texture Shelfmark will read from a viewer cache.
+pub(crate) const MAX_TEXTURE_BYTES: usize = MAX_IMAGE_BYTES;
 
 fn cached_entry(cache_root: &Path, id: Uuid) -> Option<(CacheEntry, FileStamp)> {
     let index_path = cache_root.join("texture.entries").canonicalize().ok()?;
