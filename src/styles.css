@@ -306,6 +306,8 @@ kbd { padding: 3px 5px; color: #626960; background: #f1f0e9; border: 1px solid #
 .folder-open-label { display: inline-flex; align-items: center; gap: 4px; color: #526b54; font-size: 11px; white-space: nowrap; }
 .folder-open-label span { font-size: 16px; }
 .folder-match-list { display: flex; flex-direction: column; }
+/* Two columns cut folder names to a few letters on a narrow window. */
+@media (max-width: 560px) { .folder-child-list { grid-template-columns: minmax(0, 1fr); } }
 .folder-match-row { min-width: 0; min-height: 48px; display: flex; align-items: center; gap: 9px; padding: 6px 8px; color: #63745f; background: transparent; border: 0; border-bottom: 1px solid var(--line); text-align: left; cursor: pointer; }
 .folder-match-row:hover { background: var(--sage-wash); }
 .folder-match-row > span:nth-child(2) { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 3px; }
