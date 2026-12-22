@@ -2,8 +2,9 @@ use llsd_rs::{autodetect, notation, Llsd};
 use serde::Serialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Sender};
@@ -17,6 +18,10 @@ const MAX_LOCAL_HANDSHAKE_LINE: usize = 4 * 1024;
 const LOCAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const VIEWER_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const LOGIN_WAIT: Duration = Duration::from_secs(20);
+const LOGIN_POLL: Duration = Duration::from_secs(1);
+const NOT_LOGGED_IN: &str =
+    "Firestorm is connected, but nobody is logged in yet. Log in, then inspect the viewer again.";
 
 macro_rules! leap_log {
     ($($arg:tt)*) => {{
@@ -86,6 +91,10 @@ pub struct LeapMoveResult {
 pub struct LeapController {
     shared: Arc<Mutex<LeapShared>>,
     move_lock: Arc<Mutex<()>>,
+    // The helper forwards one request at a time. Holding this for a whole
+    // round trip keeps a queued request from outliving its caller's timeout
+    // and reaching the viewer after Shelfmark has already reported a failure.
+    request_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -177,26 +186,32 @@ impl LeapController {
             shared.outgoing = None;
         }
 
-        let helper_path = match std::env::current_exe() {
-            Ok(path) => path,
+        let launch = std::env::current_exe()
+            .map_err(|error| format!("Could not locate the Shelfmark desktop app: {error}"))
+            .and_then(|helper| {
+                leap_helper_launch(
+                    &strip_windows_verbatim_prefix(helper),
+                    &address.to_string(),
+                    &token,
+                )
+            });
+        let launch = match launch {
+            Ok(launch) => launch,
             Err(error) => {
-                self.set_error(format!(
-                    "Could not locate the Shelfmark desktop app: {error}"
-                ));
-                return Err(format!(
-                    "Could not locate the Shelfmark desktop app: {error}"
-                ));
+                self.set_error(error.clone());
+                return Err(error);
             }
         };
-        let helper_path = helper_path.to_string_lossy().replace('\\', "/");
-        // LEAP parses its own command string after Firestorm's Windows argv
-        // parsing. Use LEAP's single-quote syntax so the executable boundary
-        // survives both parsers, including when the installed path has spaces.
-        let plugin_command = format!("'{helper_path}' --leap-child {address} {token}");
-        if let Err(error) = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        if let Some(directory) = &launch.search_directory {
+            command.env(
+                "PATH",
+                prepend_search_directory(directory, std::env::var_os("PATH")),
+            );
+        }
+        if let Err(error) = command
             .current_dir(executable.parent().unwrap_or_else(|| Path::new(".")))
-            .arg("--leap")
-            .arg(plugin_command)
+            .args(launch.viewer_arguments())
             .arg("--console")
             .arg("false")
             .spawn()
@@ -218,7 +233,9 @@ impl LeapController {
     pub fn inspect_viewer(&self) -> Result<LeapInspection, String> {
         let api_response = self.request("command", json!({ "op": "getAPIs" }))?;
         let api_names = collect_api_names(&api_response);
-        let avatar_id = self.active_avatar_id()?;
+        // The viewer starts its LEAP helpers before showing the login screen, so
+        // the first inspection normally runs before there is an active avatar.
+        let avatar_id = self.wait_for_active_avatar_id(LOGIN_WAIT, LOGIN_POLL)?;
 
         // LLWindow.getPaths serializes every descendant into one potentially large
         // reply. Keep initial connection inspection focused on the APIs and avatar;
@@ -226,6 +243,9 @@ impl LeapController {
         let inventory_window_paths = Vec::new();
 
         if let Ok(mut shared) = self.shared.lock() {
+            if !shared.status.connected {
+                return Err("Firestorm disconnected during the inspection.".into());
+            }
             shared.status.avatar_id = Some(avatar_id.clone());
             shared.status.api_names = api_names.clone();
             shared.status.inventory_window_paths = inventory_window_paths.clone();
@@ -244,6 +264,30 @@ impl LeapController {
         })
     }
 
+    fn wait_for_active_avatar_id(
+        &self,
+        timeout: Duration,
+        poll: Duration,
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.active_avatar_id() {
+                Err(error) if error == NOT_LOGGED_IN => {
+                    if let Ok(mut shared) = self.shared.lock() {
+                        if shared.status.connected {
+                            shared.status.message = error.clone();
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    thread::sleep(poll);
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub fn active_avatar_id(&self) -> Result<String, String> {
         let agent_response = self.request("LLAgent", json!({ "op": "getID" }))?;
         let avatar_id = find_first_string(&agent_response, &["id", "avatar_id"])
@@ -251,6 +295,10 @@ impl LeapController {
             .ok_or_else(|| format!("Firestorm did not return an avatar UUID: {agent_response}"))?;
         let parsed = uuid::Uuid::parse_str(&avatar_id)
             .map_err(|_| "Firestorm returned an invalid avatar UUID.".to_string())?;
+        // LLAgent.getID answers with the null UUID until login completes.
+        if parsed.is_nil() {
+            return Err(NOT_LOGGED_IN.into());
+        }
         Ok(parsed.hyphenated().to_string())
     }
 
@@ -400,7 +448,7 @@ impl LeapController {
                 log_move_diagnostic("move.verified_parent_changed");
             }
             Ok(_) => log_move_diagnostic("move.noop_already_in_destination"),
-            Err(error) => log_move_diagnostic(move_failure_stage(&error)),
+            Err(error) => log_move_diagnostic(move_failure_stage(error)),
         }
         result
     }
@@ -487,8 +535,11 @@ impl LeapController {
         })?;
 
         let request_id = uuid::Uuid::new_v4().hyphenated().to_string();
-        let uri = format!(
-            "secondlife:///app/shelfmark/v1/move/{expected_avatar_id}/{item_id}/{source_parent_id}/trash?grid=agni&request={request_id}"
+        let uri = native_trash_uri(
+            &expected_avatar_id,
+            &item_id,
+            &source_parent_id,
+            &request_id,
         );
         Command::new(&executable)
             .current_dir(executable.parent().unwrap_or_else(|| Path::new(".")))
@@ -501,32 +552,73 @@ impl LeapController {
 
         // The viewer asks for confirmation. Keep checking its live inventory
         // until the user responds or the request times out.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let settled = self
+            .wait_for_item_in_trash(
+                &item_id,
+                &source_parent_id,
+                &destination_id,
+                Duration::from_secs(20),
+                Duration::from_millis(450),
+                Duration::from_millis(900),
+            )?
+            .ok_or_else(|| "Firestorm Mini did not confirm the Trash move. Accept the confirmation in Firestorm, then check the item there.".to_string())?;
+        Ok(LeapMoveResult {
+            item: settled,
+            previous_parent_id: before.parent_id,
+            previous_parent_name,
+            destination_name,
+            changed: true,
+        })
+    }
+
+    /// Watch an item after its Trash request has been sent. Returns `None` if
+    /// it was still in its source folder at the deadline. From here on a failed
+    /// read says nothing about the move, so it is never reported as "not moved".
+    fn wait_for_item_in_trash(
+        &self,
+        item_id: &str,
+        source_parent_id: &str,
+        trash_id: &str,
+        timeout: Duration,
+        poll: Duration,
+        settle: Duration,
+    ) -> Result<Option<LeapInventoryItem>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut read_failure = None;
         while Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(450));
-            let current = self.read_inventory_item(&item_id)?;
-            if current.parent_id.eq_ignore_ascii_case(&destination_id) {
+            thread::sleep(poll);
+            let current = match self.read_inventory_item(item_id) {
+                Ok(item) => item,
+                Err(error) => {
+                    if !self.status().connected {
+                        return Err(unknown_move_outcome(&error));
+                    }
+                    read_failure = Some(error);
+                    continue;
+                }
+            };
+            read_failure = None;
+            if current.parent_id.eq_ignore_ascii_case(trash_id) {
                 // Read once more after the viewer has had time to process the
                 // inventory update, so an immediate optimistic change is not
                 // presented as a completed operation.
-                thread::sleep(Duration::from_millis(900));
-                let settled = self.read_inventory_item(&item_id)?;
-                if !settled.parent_id.eq_ignore_ascii_case(&destination_id) {
+                thread::sleep(settle);
+                let settled = self
+                    .read_inventory_item(item_id)
+                    .map_err(|error| unknown_move_outcome(&error))?;
+                if !settled.parent_id.eq_ignore_ascii_case(trash_id) {
                     return Err("Firestorm did not keep the item in Trash. Check its current location in the viewer.".into());
                 }
-                return Ok(LeapMoveResult {
-                    item: settled,
-                    previous_parent_id: before.parent_id,
-                    previous_parent_name,
-                    destination_name,
-                    changed: true,
-                });
+                return Ok(Some(settled));
             }
-            if !current.parent_id.eq_ignore_ascii_case(&source_parent_id) {
+            if !current.parent_id.eq_ignore_ascii_case(source_parent_id) {
                 return Err("The item changed folders while Shelfmark was waiting. Check it in Firestorm before trying again.".into());
             }
         }
-        Err("Firestorm Mini did not confirm the Trash move. Accept the confirmation in Firestorm, then check the item there.".into())
+        match read_failure {
+            Some(error) => Err(unknown_move_outcome(&error)),
+            None => Ok(None),
+        }
     }
 
     fn move_inventory_item_inner(
@@ -546,10 +638,7 @@ impl LeapController {
         let (expected_avatar_id, _) = crate::normalized_inventory_move_avatar(avatar_id)?;
         let item_id = normalize_uuid(item_id, "item")?;
         let source_parent_id = normalize_uuid(source_parent_id, "source folder")?;
-        let active_avatar = self.request("LLAgent", json!({ "op": "getID" }))?;
-        let active_avatar_id = find_first_string(&active_avatar, &["id", "avatar_id"])
-            .or_else(|| active_avatar.as_str().map(str::to_owned))
-            .ok_or_else(|| "Firestorm did not return its active avatar UUID.".to_string())?;
+        let active_avatar_id = self.active_avatar_id()?;
         if !active_avatar_id.eq_ignore_ascii_case(&expected_avatar_id) {
             return Err(format!(
                 "Firestorm is logged in as {active_avatar_id}, but this snapshot belongs to {expected_avatar_id}."
@@ -662,14 +751,17 @@ impl LeapController {
         // This command now handles Trash only. Ordinary-folder destinations
         // are rejected above so there is no Cut/Paste path to reuse stale
         // clipboard contents.
-        self.press_inventory_key("Del", inventory_tree_path)?;
+        self.press_inventory_key("Del", inventory_tree_path)
+            .map_err(|error| unknown_move_outcome(&error))?;
         log_move_diagnostic("move.trash_delete_shortcut_sent");
 
         // Read the viewer's inventory model again instead of treating a
         // delivered key as a completed move.
         for _ in 0..12 {
             thread::sleep(Duration::from_millis(250));
-            let after = self.read_inventory_item(&item_id)?;
+            let after = self
+                .read_inventory_item(&item_id)
+                .map_err(|error| unknown_move_outcome(&error))?;
             if after.parent_id.eq_ignore_ascii_case(&destination_id) {
                 log_move_diagnostic("move.live_parent_verification_succeeded");
                 return Ok(LeapMoveResult {
@@ -879,6 +971,10 @@ impl LeapController {
         event: JsonValue,
         viewer_reply_expected: bool,
     ) -> Result<JsonValue, String> {
+        let _request = self
+            .request_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let request_id = uuid::Uuid::new_v4().simple().to_string();
         let (response_tx, response_rx) = mpsc::channel();
         let outgoing = {
@@ -975,7 +1071,7 @@ fn accept_helper(
     if still_starting {
         set_shared_error(
             &shared,
-            format!("Stock Firestorm did not start its Shelfmark LEAP helper at {address}."),
+            format!("Firestorm did not start its Shelfmark LEAP helper at {address}."),
         );
     }
 }
@@ -991,6 +1087,9 @@ fn accept_authenticated(
     stream
         .set_nonblocking(false)
         .map_err(|error| format!("Could not configure the local LEAP connection: {error}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| format!("Could not tune the local LEAP connection: {error}"))?;
     stream
         .set_read_timeout(Some(LOCAL_HANDSHAKE_TIMEOUT))
         .map_err(|error| {
@@ -1014,12 +1113,8 @@ fn accept_authenticated(
         return Err("The local LEAP helper token did not match.".into());
     }
     let mut writer = writer;
-    serde_json::to_writer(&mut writer, &json!({ "accepted": true }))
+    write_json_line(&mut writer, &json!({ "accepted": true }))
         .map_err(|error| format!("Could not accept the LEAP helper: {error}"))?;
-    writer
-        .write_all(b"\n")
-        .and_then(|_| writer.flush())
-        .map_err(|error| format!("Could not finish the LEAP handshake: {error}"))?;
     reader
         .get_ref()
         .set_read_timeout(None)
@@ -1043,20 +1138,20 @@ fn accept_authenticated(
     thread::spawn(move || {
         let mut writer = writer;
         for message in outgoing_rx {
-            if serde_json::to_writer(&mut writer, &message).is_err()
-                || writer.write_all(b"\n").is_err()
-                || writer.flush().is_err()
-            {
+            if write_json_line(&mut writer, &message).is_err() {
                 break;
             }
         }
     });
 
     loop {
-        let Some(line) = read_bounded_line(&mut reader, MAX_LOCAL_JSON_LINE)
-            .map_err(|error| format!("Lost the Firestorm LEAP connection: {error}"))?
-        else {
-            break;
+        let line = match read_bounded_line(&mut reader, MAX_LOCAL_JSON_LINE) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            // Windows reports a helper that was ended together with the viewer
+            // as a reset connection. That is an ordinary disconnect.
+            Err(error) if is_disconnect(error.kind()) => break,
+            Err(error) => return Err(format!("Lost the Firestorm LEAP connection: {error}")),
         };
         let line_length = line.len();
         let Ok(message) = serde_json::from_str::<JsonValue>(&line) else {
@@ -1129,7 +1224,7 @@ fn set_shared_error(shared: &Arc<Mutex<LeapShared>>, message: String) {
     }
 }
 
-pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
+pub fn run_child(args: &[OsString]) -> Result<(), String> {
     if args.len() != 2 {
         return Err("Expected the local Shelfmark LEAP address and session token.".into());
     }
@@ -1139,8 +1234,18 @@ pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
     let token = args[1]
         .to_str()
         .ok_or_else(|| "The local LEAP token is not valid text.".to_string())?;
-    let stdin = io::stdin();
-    let intro = read_leap_packet(&mut stdin.lock()).map_err(|error| error.to_string())?;
+    run_helper(io::stdin(), &mut io::stdout().lock(), address, token)
+}
+
+/// Relay requests between Shelfmark's local socket and the viewer's LEAP pipes
+/// until either side goes away.
+fn run_helper(
+    mut viewer_input: impl Read + Send + 'static,
+    leap_writer: &mut impl Write,
+    address: &str,
+    token: &str,
+) -> Result<(), String> {
+    let intro = read_leap_packet(&mut viewer_input).map_err(|error| error.to_string())?;
     let reply_pump = take_llsd_string(intro.get("pump"), "LEAP reply pump")?;
     let command_pump = take_llsd_string(
         intro.get("data").and_then(|data| data.get("command")),
@@ -1159,12 +1264,8 @@ pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut app_writer = stream
         .try_clone()
         .map_err(|error| format!("Could not open the local LEAP writer: {error}"))?;
-    serde_json::to_writer(&mut app_writer, &json!({ "token": token }))
+    write_json_line(&mut app_writer, &json!({ "token": token }))
         .map_err(|error| format!("Could not greet Shelfmark: {error}"))?;
-    app_writer
-        .write_all(b"\n")
-        .and_then(|_| app_writer.flush())
-        .map_err(|error| format!("Could not send the LEAP greeting: {error}"))?;
     let mut app_reader = BufReader::new(reader_stream);
     app_reader
         .get_ref()
@@ -1190,10 +1291,8 @@ pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
 
     let (viewer_tx, viewer_rx) = mpsc::channel::<Result<Llsd, String>>();
     thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
         loop {
-            let packet = read_leap_packet(&mut reader);
+            let packet = read_leap_packet(&mut viewer_input);
             match &packet {
                 Ok(packet) => {
                     let pump = packet
@@ -1225,11 +1324,13 @@ pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
                 break;
             }
         }
+        // The viewer is gone or its stream is unusable. Close the local socket
+        // too: the main loop is normally blocked reading it, and would keep
+        // Shelfmark "connected" to a viewer that can no longer answer.
+        let _ = stream.shutdown(Shutdown::Both);
     });
 
     let mut app_reader = app_reader;
-    let stdout = io::stdout();
-    let mut leap_writer = stdout.lock();
     loop {
         let Some(line) = read_bounded_line(&mut app_reader, MAX_LOCAL_JSON_LINE)
             .map_err(|error| format!("Lost Shelfmark's local LEAP connection: {error}"))?
@@ -1264,7 +1365,7 @@ pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
             "Shelfmark LEAP helper: forwarding {api}.{operation} request (local id {request_id})."
         );
         let result = call_viewer_api(
-            &mut leap_writer,
+            leap_writer,
             &viewer_rx,
             api,
             event,
@@ -1282,14 +1383,19 @@ pub fn run_child(args: &[std::ffi::OsString]) -> Result<(), String> {
                 json!({ "id": request_id, "ok": false, "error": error })
             }
         };
-        serde_json::to_writer(&mut app_writer, &response)
+        write_json_line(&mut app_writer, &response)
             .map_err(|error| format!("Could not return the LEAP response: {error}"))?;
-        app_writer
-            .write_all(b"\n")
-            .and_then(|_| app_writer.flush())
-            .map_err(|error| format!("Could not finish the LEAP response: {error}"))?;
         leap_log!("Shelfmark LEAP helper: local response flushed for id {request_id}.");
     }
+}
+
+/// Send one message in a single write. Unbuffered JSON fragments would each
+/// wait for the peer's delayed acknowledgement.
+fn write_json_line(writer: &mut impl Write, value: &JsonValue) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    writer.write_all(&line)?;
+    writer.flush()
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
@@ -1360,6 +1466,10 @@ fn call_viewer_api(
     command_pump: &str,
     viewer_reply_expected: bool,
 ) -> Result<Llsd, String> {
+    // Requests run one at a time, so anything already queued is a late reply to
+    // a request that timed out. Do not let its decoding error fail this one.
+    while viewer_rx.try_recv().is_ok() {}
+
     let request_id = uuid::Uuid::new_v4().simple().to_string();
     let mut event_map = json_to_llsd(event)
         .as_map()
@@ -1525,6 +1635,113 @@ fn escape_inventory_path_component(name: &str) -> String {
     name.replace('%', "%25").replace('/', "%2F")
 }
 
+fn is_disconnect(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn unknown_move_outcome(error: &str) -> String {
+    format!("Shelfmark sent the Trash request but could not read the result, so the item may still have moved. Check it in Firestorm before trying again. ({error})")
+}
+
+/// The Firestorm Mini handler requires the parsed URL's grid to be exactly
+/// `agni`. In OpenSim-enabled builds, which Mini is, LLSLURL (fsslurl.cpp)
+/// fills in the grid's host name (`util.agni.lindenlab.com`) for every
+/// `secondlife://` URL, so that form is always refused. It keeps the authority
+/// of an `x-grid-location-info://` URL when that names no known grid host. The
+/// handler still checks the logged-in grid and avatar itself.
+fn native_trash_uri(
+    avatar_id: &str,
+    item_id: &str,
+    source_parent_id: &str,
+    request_id: &str,
+) -> String {
+    format!("x-grid-location-info://agni/app/shelfmark/v1/move/{avatar_id}/{item_id}/{source_parent_id}/trash?grid=agni&request={request_id}")
+}
+
+/// How to have the viewer start Shelfmark as its LEAP helper.
+#[derive(Debug, PartialEq, Eq)]
+struct LeapHelperLaunch {
+    /// The value of `--leap`.
+    command: String,
+    /// A directory the viewer needs at the front of its PATH to find the helper.
+    search_directory: Option<PathBuf>,
+}
+
+impl LeapHelperLaunch {
+    /// Firestorm 7.2.5 parses a lone `--leap` value as LLSD notation and drops
+    /// a plain command (setControlValueCB in llcommandlineparser.cpp); earlier
+    /// releases take it as it is. Every release passes two or more values on as
+    /// plain strings. The blank second one holds no command, so
+    /// LLLeap::create() skips it.
+    fn viewer_arguments(&self) -> [&str; 4] {
+        ["--leap", &self.command, "--leap", " "]
+    }
+}
+
+/// Build the `--leap` command for a helper path.
+///
+/// The value is split twice. LLCommandLineParser::parseCommandLineString()
+/// treats `'` and `"` alike as a toggle that it removes, with no way to escape
+/// either, but keeps a backslash. LLLeap::create() then splits on whitespace
+/// and honours backslash escapes. So a space is written `\ `, separators are
+/// written `/`, and an apostrophe cannot be passed at all. Such a path, or one
+/// that is not valid Unicode, goes through the viewer's PATH instead, which
+/// LLProcess searches (APR_PROGRAM_PATH).
+fn leap_helper_launch(
+    helper: &Path,
+    address: &str,
+    token: &str,
+) -> Result<LeapHelperLaunch, String> {
+    let command = |program: &str| {
+        let mut command = String::with_capacity(program.len() + 80);
+        for character in program.chars() {
+            match character {
+                '\\' => command.push('/'),
+                ' ' | '\t' => command.extend(['\\', character]),
+                _ => command.push(character),
+            }
+        }
+        format!("{command} --leap-child {address} {token}")
+    };
+    let passes_parsers = |text: &&str| !text.contains(['\'', '"', '\r', '\n']);
+
+    if let Some(path) = helper.to_str().filter(passes_parsers) {
+        return Ok(LeapHelperLaunch {
+            command: command(path),
+            search_directory: None,
+        });
+    }
+    let name = helper
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(passes_parsers);
+    let directory = helper
+        .parent()
+        .filter(|directory| !directory.as_os_str().as_encoded_bytes().contains(&b';'));
+    match (name, directory) {
+        (Some(name), Some(directory)) => Ok(LeapHelperLaunch {
+            command: command(name),
+            search_directory: Some(directory.to_path_buf()),
+        }),
+        _ => Err("Firestorm cannot start Shelfmark from its current location. Move or reinstall Shelfmark to a folder without an apostrophe in its path.".into()),
+    }
+}
+
+/// Put `directory` first in a Windows PATH value.
+fn prepend_search_directory(directory: &Path, path: Option<OsString>) -> OsString {
+    let mut result = directory.as_os_str().to_os_string();
+    if let Some(path) = path.filter(|path| !path.is_empty()) {
+        result.push(";");
+        result.push(path);
+    }
+    result
+}
+
 fn log_move_diagnostic(stage: &str) {
     let path = move_diagnostic_path();
     if let Some(parent) = path.parent() {
@@ -1667,8 +1884,479 @@ fn find_first_string(value: &JsonValue, keys: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_windows_verbatim_prefix;
-    use std::path::PathBuf;
+    use super::*;
+
+    const AVATAR: &str = "20000000-0000-0000-0000-000000000002";
+    const ITEM: &str = "30000000-0000-0000-0000-000000000003";
+    const SOURCE: &str = "10000000-0000-0000-0000-000000000001";
+    const TRASH: &str = "10000000-0000-0000-0000-000000000009";
+    const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+    /// LLCommandLineParser::parseCommandLineString() from Firestorm 7.2.5:
+    /// double every lone backslash, then boost::escaped_list_separator with
+    /// `\` as escape, space/CR/LF as separators and either quote as a toggle.
+    fn viewer_command_line_tokens(line: &str) -> Vec<String> {
+        let mut doubled = String::new();
+        let mut input = line.chars().peekable();
+        while let Some(character) = input.next() {
+            doubled.push(character);
+            if character == '\\' {
+                doubled.push('\\');
+                input.next_if_eq(&'\\');
+            }
+        }
+        let mut tokens = vec![String::new()];
+        let mut quoted = false;
+        let mut input = doubled.chars();
+        while let Some(character) = input.next() {
+            match character {
+                '\\' => tokens.last_mut().unwrap().push(input.next().unwrap()),
+                '\'' | '"' => quoted = !quoted,
+                ' ' | '\r' | '\n' if !quoted => tokens.push(String::new()),
+                _ => tokens.last_mut().unwrap().push(character),
+            }
+        }
+        tokens.retain(|token| !token.is_empty());
+        tokens
+    }
+
+    /// LLStringUtil::getTokens(plugin, " \t\r\n", "", "\"'", "\\") as used by
+    /// LLLeap::create(). An unmatched quote is an ordinary character.
+    fn leap_command_tokens(command: &str) -> Vec<String> {
+        let input = command.chars().collect::<Vec<_>>();
+        let escaped = |at: usize| input[at] == '\\' && at + 1 < input.len();
+        let mut tokens = Vec::new();
+        let mut token: Option<String> = None;
+        let mut at = 0;
+        while at < input.len() {
+            if escaped(at) {
+                token.get_or_insert_default().push(input[at + 1]);
+                at += 2;
+                continue;
+            }
+            match input[at] {
+                ' ' | '\t' | '\r' | '\n' => {
+                    tokens.extend(token.take());
+                    at += 1;
+                    continue;
+                }
+                quote @ ('"' | '\'') => {
+                    let mut collected = String::new();
+                    let mut end = at + 1;
+                    while end < input.len() && (escaped(end) || input[end] != quote) {
+                        end += usize::from(escaped(end));
+                        collected.push(input[end]);
+                        end += 1;
+                    }
+                    if end < input.len() {
+                        token.get_or_insert_default().push_str(&collected);
+                        at = end + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            token.get_or_insert_default().push(input[at]);
+            at += 1;
+        }
+        tokens.extend(token);
+        tokens
+    }
+
+    /// The plugin command lines Firestorm runs for these process arguments.
+    fn plugins_started_by_viewer(arguments: &[&str]) -> Vec<Vec<String>> {
+        // std::process::Command on Windows quotes arguments that contain
+        // whitespace; none of these contain a quote or end in a backslash.
+        let line = arguments
+            .iter()
+            .map(|argument| {
+                assert!(!argument.contains('"') && !argument.ends_with('\\'));
+                if argument.contains([' ', '\t']) {
+                    format!("\"{argument}\"")
+                } else {
+                    argument.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let tokens = viewer_command_line_tokens(&line);
+        let values = tokens
+            .chunks(2)
+            .filter(|pair| pair[0] == "--leap")
+            .map(|pair| pair[1].clone())
+            .collect::<Vec<_>>();
+        // A lone value would be parsed as LLSD notation by 7.2.5.
+        assert!(values.len() > 1, "{tokens:?}");
+        values
+            .iter()
+            .map(|value| leap_command_tokens(value))
+            .filter(|argv| !argv.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn viewer_starts_the_helper_from_any_windows_path() {
+        for (helper, program, search_directory) in [
+            (
+                r"C:\Users\Ana\AppData\Local\Shelfmark\shelfmark.exe",
+                "C:/Users/Ana/AppData/Local/Shelfmark/shelfmark.exe",
+                None,
+            ),
+            (
+                r"C:\Program Files\My  Shelfmark (2) & co\shelfmark.exe",
+                "C:/Program Files/My  Shelfmark (2) & co/shelfmark.exe",
+                None,
+            ),
+            (
+                r"F:\Zoë 東京\Møller\shelfmark.exe",
+                "F:/Zoë 東京/Møller/shelfmark.exe",
+                None,
+            ),
+            (
+                r"\\server\share name\shelfmark.exe",
+                "//server/share name/shelfmark.exe",
+                None,
+            ),
+            (
+                "C:/Users/O'Brien Smith/Shelfmark/shelfmark.exe",
+                "shelfmark.exe",
+                Some("C:/Users/O'Brien Smith/Shelfmark"),
+            ),
+            (
+                "C:/Users/Zoë 'Zo' O'Neil/my shelfmark.exe",
+                "my shelfmark.exe",
+                Some("C:/Users/Zoë 'Zo' O'Neil"),
+            ),
+        ] {
+            let launch = leap_helper_launch(Path::new(helper), "127.0.0.1:5000", "token").unwrap();
+            assert_eq!(
+                launch.search_directory.as_deref(),
+                search_directory.map(Path::new)
+            );
+            let mut arguments = launch.viewer_arguments().to_vec();
+            arguments.extend(["--console", "false"]);
+            assert_eq!(
+                plugins_started_by_viewer(&arguments),
+                [[program, "--leap-child", "127.0.0.1:5000", "token"]],
+                "{helper}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_path_that_firestorm_cannot_receive_is_refused() {
+        for helper in [
+            "C:/Tools/O'Brien's shelfmark.exe",
+            "C:/a;b/O'Brien/shelfmark.exe",
+        ] {
+            assert!(leap_helper_launch(Path::new(helper), "127.0.0.1:5000", "token").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_path_that_is_not_unicode_is_not_corrupted() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let directory = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xff dir"));
+        let launch =
+            leap_helper_launch(&directory.join("shelfmark.exe"), "127.0.0.1:5000", "token")
+                .unwrap();
+        assert_eq!(
+            launch.command,
+            "shelfmark.exe --leap-child 127.0.0.1:5000 token"
+        );
+        assert_eq!(launch.search_directory.as_deref(), Some(directory));
+        assert_eq!(
+            prepend_search_directory(directory, Some("C:/Windows".into())).as_bytes(),
+            b"/opt/\xff dir;C:/Windows"
+        );
+        assert_eq!(
+            prepend_search_directory(directory, None).as_bytes(),
+            b"/opt/\xff dir"
+        );
+    }
+
+    #[test]
+    fn native_request_names_the_grid_the_mini_handler_expects() {
+        assert_eq!(
+            native_trash_uri(AVATAR, ITEM, SOURCE, "request"),
+            format!("x-grid-location-info://agni/app/shelfmark/v1/move/{AVATAR}/{ITEM}/{SOURCE}/trash?grid=agni&request=request")
+        );
+    }
+
+    /// A controller joined to a fake helper that answers with `reply`. The
+    /// helper disconnects when `reply` returns `None`.
+    fn connected_controller(
+        mut reply: impl FnMut(&JsonValue) -> Option<Result<JsonValue, String>> + Send + 'static,
+    ) -> LeapController {
+        let controller = LeapController::default();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shared = controller.shared.clone();
+        thread::spawn(move || accept_authenticated(listener.accept().unwrap().0, "token", &shared));
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.write_all(b"{\"token\":\"token\"}\n").unwrap();
+        thread::spawn(move || {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            lines.next();
+            for line in lines.map_while(Result::ok) {
+                let request: JsonValue = serde_json::from_str(&line).unwrap();
+                let Some(result) = reply(&request) else {
+                    break;
+                };
+                let mut response = match result {
+                    Ok(result) => json!({ "ok": true, "result": result }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                };
+                response["id"] = request["id"].clone();
+                writeln!(stream, "{response}").unwrap();
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+        wait_until(|| controller.status().connected);
+        controller
+    }
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn item_in(parent: &str) -> JsonValue {
+        json!({ "items": { ITEM: { "name": "Coat", "parent_id": parent, "asset_type": "object" } } })
+    }
+
+    #[test]
+    fn null_avatar_before_login_is_not_an_active_avatar() {
+        let controller = connected_controller(|_| Some(Ok(json!({ "id": NIL }))));
+        assert_eq!(controller.active_avatar_id().unwrap_err(), NOT_LOGGED_IN);
+        assert_eq!(
+            controller
+                .wait_for_active_avatar_id(Duration::from_millis(30), Duration::from_millis(5))
+                .unwrap_err(),
+            NOT_LOGGED_IN
+        );
+        assert_eq!(controller.status().message, NOT_LOGGED_IN);
+        assert_eq!(controller.status().avatar_id, None);
+
+        let mut calls = 0;
+        let controller = connected_controller(move |_| {
+            calls += 1;
+            Some(Ok(json!({ "id": if calls < 3 { NIL } else { AVATAR } })))
+        });
+        assert_eq!(
+            controller
+                .wait_for_active_avatar_id(Duration::from_secs(10), Duration::from_millis(5))
+                .unwrap(),
+            AVATAR
+        );
+    }
+
+    fn wait_for_trash(controller: &LeapController) -> Result<Option<LeapInventoryItem>, String> {
+        controller.wait_for_item_in_trash(
+            ITEM,
+            SOURCE,
+            TRASH,
+            Duration::from_millis(500),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        )
+    }
+
+    #[test]
+    fn trash_move_is_confirmed_only_when_the_item_stays_there() {
+        let mut parents = vec![TRASH, TRASH, SOURCE];
+        let controller =
+            connected_controller(move |_| Some(Ok(item_in(parents.pop().unwrap_or(TRASH)))));
+        assert_eq!(
+            wait_for_trash(&controller).unwrap().unwrap().parent_id,
+            TRASH
+        );
+
+        let mut parents = vec![SOURCE, TRASH];
+        let controller = connected_controller(move |_| Some(Ok(item_in(parents.pop().unwrap()))));
+        assert!(wait_for_trash(&controller)
+            .unwrap_err()
+            .contains("did not keep the item in Trash"));
+
+        let controller = connected_controller(|_| Some(Ok(item_in(SOURCE))));
+        assert!(wait_for_trash(&controller).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_read_after_a_trash_request_is_not_reported_as_unmoved() {
+        // One slow reply must not hide a move that succeeded.
+        let mut calls = 0;
+        let controller = connected_controller(move |_| {
+            calls += 1;
+            Some(if calls == 1 {
+                Err("Firestorm did not answer the LEAP API request in time.".into())
+            } else {
+                Ok(item_in(TRASH))
+            })
+        });
+        assert!(wait_for_trash(&controller).unwrap().is_some());
+
+        let controller = connected_controller(|_| Some(Err("no answer".into())));
+        assert!(wait_for_trash(&controller)
+            .unwrap_err()
+            .contains("may still have moved"));
+
+        let controller = connected_controller(|_| None);
+        assert!(wait_for_trash(&controller)
+            .unwrap_err()
+            .contains("may still have moved"));
+        assert_eq!(controller.status().phase, "disconnected");
+    }
+
+    #[test]
+    fn requests_reach_the_helper_one_at_a_time() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let controller = {
+            let shared_state = Arc::new(Mutex::new(None::<Arc<Mutex<LeapShared>>>));
+            let state = shared_state.clone();
+            let sent = sent.clone();
+            let controller = connected_controller(move |request| {
+                thread::sleep(Duration::from_millis(20));
+                let pending = state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|shared| shared.lock().unwrap().pending.len());
+                sent.lock().unwrap().push(pending);
+                Some(Ok(request["event"].clone()))
+            });
+            *shared_state.lock().unwrap() = Some(controller.shared.clone());
+            controller
+        };
+        let workers = (0..4)
+            .map(|number| {
+                let controller = controller.clone();
+                thread::spawn(move || {
+                    let event = json!({ "number": number });
+                    assert_eq!(controller.request("Test", event.clone()).unwrap(), event);
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(*sent.lock().unwrap(), vec![Some(1); 4]);
+    }
+
+    #[test]
+    fn local_connection_with_the_wrong_token_is_refused() {
+        let controller = LeapController::default();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.write_all(b"{\"token\":\"guess\"}\n").unwrap();
+        assert!(
+            accept_authenticated(listener.accept().unwrap().0, "token", &controller.shared)
+                .is_err()
+        );
+        assert!(!controller.status().connected);
+    }
+
+    fn leap_packet(value: JsonValue) -> Vec<u8> {
+        let body =
+            notation::to_vec(&json_to_llsd(value), &notation::FormatterContext::default()).unwrap();
+        [format!("{}:", body.len()).into_bytes(), body].concat()
+    }
+
+    #[test]
+    fn helper_leaves_when_the_viewer_goes_away() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            // The viewer sends its introduction and then closes the pipe.
+            let intro = leap_packet(json!({ "pump": "reply", "data": { "command": "command" } }));
+            let result = run_helper(io::Cursor::new(intro), &mut Vec::new(), &address, "token");
+            done_tx.send(result).unwrap();
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(b"{\"accepted\":true}\n").unwrap();
+        // Shelfmark keeps its end open, as it does while it has nothing to ask.
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        let mut greeting = String::new();
+        stream.read_to_string(&mut greeting).unwrap();
+        assert_eq!(greeting, "{\"token\":\"token\"}\n");
+    }
+
+    /// Answers the request most recently written by `call_viewer_api`.
+    struct FakeViewer {
+        replies: Sender<Result<Llsd, String>>,
+        written: Vec<u8>,
+    }
+
+    impl Write for FakeViewer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let request = read_leap_packet(&mut self.written.as_slice())?;
+            let reqid = request.get("data").and_then(|data| data.get("reqid"));
+            for (reqid, value) in [
+                (Llsd::String("someone else".into()), "wrong"),
+                (reqid.unwrap().clone(), "Zoë's 東京 \\ \"coat\""),
+            ] {
+                let data = HashMap::from([
+                    ("reqid".into(), reqid),
+                    ("value".into(), Llsd::String(value.into())),
+                ]);
+                let _ = self.replies.send(Ok(Llsd::Map(HashMap::from([(
+                    "data".into(),
+                    Llsd::Map(data),
+                )]))));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stale_and_foreign_replies_do_not_answer_a_request() {
+        let (replies, viewer_rx) = mpsc::channel();
+        replies
+            .send(Err("Invalid LLSD packet from a late reply".into()))
+            .unwrap();
+        let mut viewer = FakeViewer {
+            replies,
+            written: Vec::new(),
+        };
+        let response = call_viewer_api(
+            &mut viewer,
+            &viewer_rx,
+            "LLInventory",
+            json!({ "op": "test" }),
+            "reply",
+            "command",
+            true,
+        )
+        .unwrap();
+        assert_eq!(llsd_to_json(&response)["value"], "Zoë's 東京 \\ \"coat\"");
+    }
+
+    #[test]
+    fn leap_packets_are_length_checked_and_keep_utf8() {
+        let name = json!({ "name": "Zoë 東京" });
+        let packets = [leap_packet(name.clone()), leap_packet(name.clone())].concat();
+        let mut reader = packets.as_slice();
+        assert_eq!(llsd_to_json(&read_leap_packet(&mut reader).unwrap()), name);
+        assert_eq!(llsd_to_json(&read_leap_packet(&mut reader).unwrap()), name);
+
+        for invalid in ["0:", "x:", ":", "99999999999:", "67108865:", "5:ab"] {
+            assert!(
+                read_leap_packet(&mut invalid.as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn strips_only_equivalent_windows_verbatim_prefixes() {
