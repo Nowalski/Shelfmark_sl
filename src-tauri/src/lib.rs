@@ -450,6 +450,7 @@ fn search_inventory_page(
     sort: Option<String>,
     offset: u32,
     limit: u32,
+    note_item_ids: Option<Vec<String>>,
 ) -> Result<store::InventoryPage, String> {
     store::search_page(
         &app,
@@ -461,6 +462,7 @@ fn search_inventory_page(
         sort.as_deref(),
         offset,
         limit,
+        note_item_ids,
     )
 }
 

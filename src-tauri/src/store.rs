@@ -546,6 +546,7 @@ pub fn search(
         None,
         0,
         limit.unwrap_or(150),
+        None,
     )?
     .items)
 }
@@ -561,6 +562,7 @@ pub fn search_page(
     sort: Option<&str>,
     offset: u32,
     limit: u32,
+    note_item_ids: Option<Vec<String>>,
 ) -> Result<InventoryPage, String> {
     let connection = open_connection(app)?;
     let snapshot = connection.unchecked_transaction().map_err(db_error)?;
@@ -574,6 +576,7 @@ pub fn search_page(
         sort,
         offset,
         limit,
+        note_item_ids.as_deref(),
     )
 }
 
@@ -911,6 +914,9 @@ fn items_by_ids_in(
         .collect())
 }
 
+/// `note_item_ids` are the items whose personal note matches the query. Notes
+/// stay in the frontend, so it matches them and the ids are unioned with the
+/// text results here, where filtering, sorting and paging happen.
 #[allow(clippy::too_many_arguments)]
 fn search_page_in(
     connection: &Connection,
@@ -922,12 +928,11 @@ fn search_page_in(
     sort: Option<&str>,
     offset: u32,
     limit: u32,
+    note_item_ids: Option<&[String]>,
 ) -> Result<InventoryPage, String> {
     let page_size = limit.clamp(1, 200) as i64;
     let fetch_limit = page_size + 1;
     let offset = offset as i64;
-    let raw_query = query;
-    let query = fts_query(&raw_query);
     let kind = kind.filter(|kind| !kind.is_empty() && kind != "Any type");
     let candidate_filter = candidate_filter.filter(|label| !label.is_empty());
     if candidate_filter.as_deref().is_some_and(|label| {
@@ -945,97 +950,55 @@ fn search_page_in(
         return Err("Unknown inventory clue filter.".into());
     }
     let sort = sort.unwrap_or("Relevance");
-    let fts_order = match sort {
-        "Name A–Z" => "i.name COLLATE NOCASE, i.item_id",
-        "Newest first" => "i.created_at DESC, i.name COLLATE NOCASE, i.item_id",
-        _ => "rank, i.item_id",
-    };
-    let browse_order = match sort {
-        "Name A–Z" => "name COLLATE NOCASE, item_id",
-        _ => "created_at DESC, name COLLATE NOCASE, item_id",
-    };
     let now = now_timestamp();
-    let recent_cutoff = now.saturating_sub(30 * 24 * 60 * 60);
-    let mut rows = if let Some(fts_query) = query {
-        let sql = format!(
-             "SELECT i.item_id, i.avatar_id, i.name, i.description, i.path_json, i.kind, i.asset_type,
-                    i.inventory_type, i.creator_id, i.created_at, i.is_link, i.candidate_label,
-                    i.owner_mask, i.next_owner_mask, i.linked_target_id, i.is_favorite, i.parent_id, i.possible_duplicate
-             FROM inventory_fts JOIN inventory_items i ON i.avatar_id=inventory_fts.avatar_id AND i.item_id=inventory_fts.item_id
-             WHERE inventory_fts MATCH ?1 AND i.avatar_id=?2 AND (?3 IS NULL OR i.kind=?3)
-               AND (?4 IS NULL OR (?4='All clues' AND (i.candidate_label<>'' OR i.possible_duplicate=1))
-                    OR (?4='Possible duplicate' AND i.possible_duplicate=1) OR i.candidate_label=?4)
-               AND (?5=0 OR (i.created_at>=?6 AND i.created_at<=?7))
-             ORDER BY {fts_order} LIMIT ?8 OFFSET ?9"
-        );
-        let mut statement = connection.prepare(&sql).map_err(db_error)?;
-        let found = statement
-            .query_map(
-                params![
-                    fts_query,
-                    avatar_id,
-                    kind,
-                    candidate_filter,
-                    recent_only,
-                    recent_cutoff,
-                    now,
-                    fetch_limit,
-                    offset
-                ],
-                row_to_item,
-            )
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)?;
-        if found.is_empty() {
-            let exact_match_exists = if offset > 0 {
-                connection
-                    .query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM inventory_fts
-                           JOIN inventory_items i ON i.avatar_id=inventory_fts.avatar_id AND i.item_id=inventory_fts.item_id
-                           WHERE inventory_fts MATCH ?1 AND i.avatar_id=?2
-                             AND (?3 IS NULL OR i.kind=?3)
-                             AND (?4 IS NULL OR (?4='All clues' AND (i.candidate_label<>'' OR i.possible_duplicate=1))
-                                  OR (?4='Possible duplicate' AND i.possible_duplicate=1) OR i.candidate_label=?4)
-                             AND (?5=0 OR (i.created_at>=?6 AND i.created_at<=?7))
-                         )",
-                        params![
-                            fts_query,
-                            avatar_id,
-                            kind,
-                            candidate_filter,
-                            recent_only,
-                            recent_cutoff,
-                            now
-                        ],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(db_error)?
-            } else {
-                false
-            };
-            if exact_match_exists {
-                found
-            } else {
-                fuzzy_search_page(
-                    connection,
-                    &avatar_id,
-                    &raw_query,
-                    kind.as_deref(),
-                    candidate_filter.as_deref(),
-                    recent_only,
-                    sort,
-                    recent_cutoff,
-                    now,
-                    offset,
-                    fetch_limit,
-                )?
-            }
+    let filters = SearchFilters {
+        avatar_id: &avatar_id,
+        kind: kind.as_deref(),
+        candidate_filter: candidate_filter.as_deref(),
+        recent_only,
+        recent_cutoff: now.saturating_sub(30 * 24 * 60 * 60),
+        now,
+        sort,
+    };
+    let text = query.trim();
+    let mut rows = if !text.is_empty() {
+        let note_ids = note_item_ids
+            .filter(|ids| !ids.is_empty())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let indexed_query = fts_query(text);
+        // Symbols and emoji are not indexed words, so they are looked up as
+        // literal text instead.
+        let matching = match &indexed_query {
+            Some(query) => TextMatch::Words(query),
+            None => TextMatch::Literal(text),
+        };
+        let found = matched_items(
+            connection,
+            matching,
+            note_ids.as_deref(),
+            &filters,
+            offset,
+            fetch_limit,
+        )?;
+        // Typo tolerance applies only when nothing at all matches, so it never
+        // hides note matches. A later page can be empty without being a miss.
+        if found.is_empty()
+            && indexed_query.is_some()
+            && (offset == 0
+                || matched_items(connection, matching, note_ids.as_deref(), &filters, 0, 1)?
+                    .is_empty())
+        {
+            fuzzy_search_page(connection, text, &filters, offset, fetch_limit)?
         } else {
             found
         }
     } else {
+        let browse_order = match sort {
+            "Name A–Z" => "name COLLATE NOCASE, item_id",
+            _ => "created_at DESC, name COLLATE NOCASE, item_id",
+        };
         let sql = format!(
             "SELECT item_id, avatar_id, name, description, path_json, kind, asset_type,
                     inventory_type, creator_id, created_at, is_link, candidate_label, owner_mask, next_owner_mask, linked_target_id, is_favorite, parent_id, possible_duplicate
@@ -1049,12 +1012,12 @@ fn search_page_in(
         let found = statement
             .query_map(
                 params![
-                    avatar_id,
-                    kind,
-                    candidate_filter,
-                    recent_only,
-                    recent_cutoff,
-                    now,
+                    filters.avatar_id,
+                    filters.kind,
+                    filters.candidate_filter,
+                    filters.recent_only,
+                    filters.recent_cutoff,
+                    filters.now,
                     fetch_limit,
                     offset
                 ],
@@ -1074,81 +1037,155 @@ fn search_page_in(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fuzzy_search_page(
-    connection: &Connection,
-    avatar_id: &str,
-    query: &str,
-    kind: Option<&str>,
-    candidate_filter: Option<&str>,
+struct SearchFilters<'a> {
+    avatar_id: &'a str,
+    kind: Option<&'a str>,
+    candidate_filter: Option<&'a str>,
     recent_only: bool,
-    sort: &str,
     recent_cutoff: i64,
     now: i64,
+    sort: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum TextMatch<'a> {
+    /// An FTS5 expression over the indexed words.
+    Words(&'a str),
+    /// A substring, for queries that contain no indexable word.
+    Literal(&'a str),
+}
+
+/// One page of the items matching the text, plus those listed in `note_ids`
+/// (a JSON array, so any number of ids uses a single bound parameter).
+fn matched_items(
+    connection: &Connection,
+    text: TextMatch<'_>,
+    note_ids: Option<&str>,
+    filters: &SearchFilters<'_>,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<DbItem>, String> {
+    let (query, predicate, name_match) = match text {
+        TextMatch::Words(query) => (
+            query,
+            "inventory_fts MATCH ?1",
+            "i.item_id IN (SELECT item_id FROM inventory_fts
+                           WHERE inventory_fts MATCH ?11 AND avatar_id=?2)",
+        ),
+        TextMatch::Literal(query) => (
+            query,
+            // " / " only joins folder names; it is not part of any of them.
+            "(instr(lower(inventory_fts.name), lower(?1))
+              OR instr(lower(replace(inventory_fts.path, ' / ', ' ')), lower(?1))
+              OR instr(lower(inventory_fts.description), lower(?1))
+              OR instr(lower(inventory_fts.tags), lower(?1)))",
+            "instr(lower(i.name), lower(?1))",
+        ),
+    };
+    let columns = "i.item_id, i.avatar_id, i.name, i.description, i.path_json, i.kind, i.asset_type,
+        i.inventory_type, i.creator_id, i.created_at, i.is_link, i.candidate_label,
+        i.owner_mask, i.next_owner_mask, i.linked_target_id, i.is_favorite, i.parent_id, i.possible_duplicate";
+    let conditions = "i.avatar_id=?2 AND (?3 IS NULL OR i.kind=?3)
+        AND (?4 IS NULL OR (?4='All clues' AND (i.candidate_label<>'' OR i.possible_duplicate=1))
+             OR (?4='Possible duplicate' AND i.possible_duplicate=1) OR i.candidate_label=?4)
+        AND (?5=0 OR (i.created_at>=?6 AND i.created_at<=?7))";
+    let order = match (filters.sort, note_ids, text) {
+        ("Name A–Z", _, _) => "i.name COLLATE NOCASE, i.item_id".to_string(),
+        ("Newest first", _, _) => "i.created_at DESC, i.name COLLATE NOCASE, i.item_id".into(),
+        (_, None, TextMatch::Words(_)) => "rank, i.item_id".into(),
+        (_, None, TextMatch::Literal(_)) => {
+            format!("{name_match} DESC, i.name COLLATE NOCASE, i.item_id")
+        }
+        // Name matches, then noted items, then matches in other fields.
+        (_, Some(_), _) => {
+            format!("{name_match} DESC, hits.noted DESC, hits.score IS NULL, hits.score, i.item_id")
+        }
+    };
+    let sql = if note_ids.is_none() {
+        format!(
+            "SELECT {columns}
+             FROM inventory_fts JOIN inventory_items i
+               ON i.avatar_id=inventory_fts.avatar_id AND i.item_id=inventory_fts.item_id
+             WHERE {predicate} AND {conditions}
+             ORDER BY {order} LIMIT ?8 OFFSET ?9"
+        )
+    } else {
+        // CROSS JOIN keeps the matches as the outer loop, so items are looked
+        // up by primary key.
+        format!(
+            "WITH matches(item_id, score, noted) AS (
+               SELECT item_id, rank, 0 FROM inventory_fts
+                 WHERE {predicate} AND inventory_fts.avatar_id=?2
+               UNION ALL SELECT value, NULL, 1 FROM json_each(?10)
+             ),
+             hits AS (
+               SELECT item_id, MIN(score) AS score, MAX(noted) AS noted
+               FROM matches GROUP BY item_id
+             )
+             SELECT {columns}
+             FROM hits CROSS JOIN inventory_items i ON i.item_id=hits.item_id
+             WHERE {conditions}
+             ORDER BY {order} LIMIT ?8 OFFSET ?9"
+        )
+    };
+    let name_query = match text {
+        TextMatch::Words(query) => format!("{{name}} : ({query})"),
+        TextMatch::Literal(_) => String::new(),
+    };
+    let mut statement = connection.prepare(&sql).map_err(db_error)?;
+    let mut values = vec![
+        Value::from(query.to_string()),
+        Value::from(filters.avatar_id.to_string()),
+        Value::from(filters.kind.map(str::to_string)),
+        Value::from(filters.candidate_filter.map(str::to_string)),
+        Value::from(i64::from(filters.recent_only)),
+        Value::from(filters.recent_cutoff),
+        Value::from(filters.now),
+        Value::from(limit),
+        Value::from(offset),
+        Value::from(note_ids.map(str::to_string)),
+        Value::from(name_query),
+    ];
+    // Bind only as many parameters as this statement refers to.
+    values.truncate(statement.parameter_count());
+    let rows = statement
+        .query_map(params_from_iter(values), row_to_item)
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+fn fuzzy_search_page(
+    connection: &Connection,
+    query: &str,
+    filters: &SearchFilters<'_>,
     offset: i64,
     limit: i64,
 ) -> Result<Vec<DbItem>, String> {
     let terms = search_tokens(query);
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut groups = Vec::with_capacity(terms.len());
     for term in &terms {
-        let candidates = indexed_spelling_candidates(connection, term)?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        groups.push(candidates);
-    }
-
-    let fts_query = groups
-        .iter()
-        .map(|group| {
-            let alternatives = group
+        // The typed prefix stays an option, so a partial or accented word next
+        // to the misspelled one still matches (the vocabulary has no accents).
+        let mut alternatives = vec![prefix_term(term)];
+        alternatives.extend(
+            indexed_spelling_candidates(connection, term)?
                 .iter()
-                .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            format!("({alternatives})")
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ");
-
-    let fts_order = match sort {
-        "Name A–Z" => "i.name COLLATE NOCASE, i.item_id",
-        "Newest first" => "i.created_at DESC, i.name COLLATE NOCASE, i.item_id",
-        _ => "rank, i.item_id",
-    };
-    let sql = format!(
-        "SELECT i.item_id, i.avatar_id, i.name, i.description, i.path_json, i.kind, i.asset_type,
-                i.inventory_type, i.creator_id, i.created_at, i.is_link, i.candidate_label,
-                i.owner_mask, i.next_owner_mask, i.linked_target_id, i.is_favorite, i.parent_id, i.possible_duplicate
-         FROM inventory_fts JOIN inventory_items i
-           ON i.avatar_id=inventory_fts.avatar_id AND i.item_id=inventory_fts.item_id
-         WHERE inventory_fts MATCH ?1 AND i.avatar_id=?2 AND (?3 IS NULL OR i.kind=?3)
-           AND (?4 IS NULL OR (?4='All clues' AND (i.candidate_label<>'' OR i.possible_duplicate=1))
-                OR (?4='Possible duplicate' AND i.possible_duplicate=1) OR i.candidate_label=?4)
-           AND (?5=0 OR (i.created_at>=?6 AND i.created_at<=?7))
-         ORDER BY {fts_order} LIMIT ?8 OFFSET ?9"
-    );
-    let mut statement = connection.prepare(&sql).map_err(db_error)?;
-    let rows = statement
-        .query_map(
-            params![
-                fts_query,
-                avatar_id,
-                kind,
-                candidate_filter,
-                recent_only,
-                recent_cutoff,
-                now,
-                limit,
-                offset.max(0)
-            ],
-            row_to_item,
-        )
-        .map_err(db_error)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+                .map(|term| format!("\"{}\"", term.replace('"', "\"\""))),
+        );
+        groups.push(format!("({})", alternatives.join(" OR ")));
+    }
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fts_query = groups.join(" AND ");
+    matched_items(
+        connection,
+        TextMatch::Words(&fts_query),
+        None,
+        filters,
+        offset,
+        limit,
+    )
 }
 
 fn indexed_spelling_candidates(connection: &Connection, term: &str) -> Result<Vec<String>, String> {
@@ -1227,7 +1264,9 @@ fn search_tokens(value: &str) -> Vec<String> {
     let normalized = value
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() {
+            // Combining accents (decomposed input) belong to their word; the
+            // index tokenizer strips them.
+            if c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c) {
                 c.to_lowercase().collect::<String>()
             } else {
                 " ".into()
@@ -1236,6 +1275,7 @@ fn search_tokens(value: &str) -> Vec<String> {
         .collect::<String>();
     normalized
         .split_whitespace()
+        .filter(|token| token.chars().any(char::is_alphanumeric))
         .take(8)
         .map(str::to_string)
         .collect()
@@ -2046,31 +2086,24 @@ fn is_possible_duplicate(item: &InventoryItem, groups: &DuplicateGroups) -> bool
 }
 
 fn fts_query(value: &str) -> Option<String> {
-    let normalized = value
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() {
-                c.to_lowercase().collect::<String>()
-            } else {
-                " ".into()
-            }
-        })
-        .collect::<String>();
-    let tokens = normalized
-        .split_whitespace()
-        .filter(|token| token.len() <= 64)
-        .take(8)
-        .collect::<Vec<_>>();
+    let tokens = search_tokens(value);
     if tokens.is_empty() {
         return None;
     }
     Some(
         tokens
             .iter()
-            .map(|token| format!("\"{}\"*", token.replace('"', "\"\"")))
+            .map(|token| prefix_term(token))
             .collect::<Vec<_>>()
             .join(" AND "),
     )
+}
+
+/// A quoted FTS5 prefix term. Very long words (unspaced scripts) are shortened,
+/// which still matches them, rather than dropped from the query.
+fn prefix_term(token: &str) -> String {
+    let prefix = token.chars().take(64).collect::<String>();
+    format!("\"{}\"*", prefix.replace('"', "\"\""))
 }
 
 fn now_timestamp() -> i64 {
@@ -2272,6 +2305,7 @@ mod tests {
             Some("Name A–Z"),
             0,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(duplicates.items.len(), 2);
@@ -2507,6 +2541,7 @@ mod tests {
             Some("Name A–Z"),
             0,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(first_page.items.len(), 10);
@@ -2526,6 +2561,7 @@ mod tests {
             Some("Name A–Z"),
             0,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(body_fit_page.items.len(), 10);
@@ -2545,6 +2581,7 @@ mod tests {
             Some("Name A–Z"),
             10,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(second_page.items.len(), 10);
@@ -2560,6 +2597,7 @@ mod tests {
             Some("Name A–Z"),
             20,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(final_page.items.len(), 1);
@@ -2575,6 +2613,7 @@ mod tests {
             Some("Name A–Z"),
             0,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(fuzzy_first.items.len(), 10);
@@ -2589,6 +2628,7 @@ mod tests {
             Some("Name A–Z"),
             20,
             10,
+            None,
         )
         .unwrap();
         assert_eq!(fuzzy_last.items.len(), 1);
@@ -2604,6 +2644,7 @@ mod tests {
             Some("Newest first"),
             0,
             15,
+            None,
         )
         .unwrap();
         assert_eq!(recent_page.items.len(), 15);
@@ -2821,6 +2862,7 @@ mod tests {
             Some("Relevance"),
             0,
             100,
+            None,
         )
         .unwrap();
         assert_eq!(first_page.items.len(), 100);
@@ -2835,6 +2877,7 @@ mod tests {
             Some("Relevance"),
             100,
             100,
+            None,
         )
         .unwrap();
         assert_eq!(second_page.items.len(), 100);
@@ -2852,6 +2895,7 @@ mod tests {
             Some("Relevance"),
             0,
             100,
+            None,
         )
         .unwrap();
         eprintln!(
@@ -2864,6 +2908,43 @@ mod tests {
             .name
             .to_lowercase()
             .contains("collection"));
+
+        let note_ids = (0..5_000)
+            .map(|index| format!("stress-item-{:06}", index * 40))
+            .collect::<Vec<_>>();
+        for sort in ["Relevance", "Name A–Z"] {
+            let started = std::time::Instant::now();
+            let noted_page = search_page_in(
+                &connection,
+                avatar_id.into(),
+                "collection".into(),
+                None,
+                None,
+                false,
+                Some(sort),
+                100,
+                100,
+                Some(&note_ids),
+            )
+            .unwrap();
+            eprintln!("200k {sort} search with 5k notes: {:?}", started.elapsed());
+            assert_eq!(noted_page.items.len(), 100);
+        }
+        let started = std::time::Instant::now();
+        search_page_in(
+            &connection,
+            avatar_id.into(),
+            "collection".into(),
+            None,
+            None,
+            false,
+            Some("Relevance"),
+            100,
+            100,
+            None,
+        )
+        .unwrap();
+        eprintln!("200k plain search: {:?}", started.elapsed());
     }
 
     #[test]
@@ -2912,6 +2993,230 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(duplicate_flags, vec![1, 1, 0]);
+    }
+
+    fn search_names(connection: &Connection, query: &str) -> Vec<String> {
+        search_page_in(
+            connection,
+            "text@secondlife".into(),
+            query.into(),
+            None,
+            None,
+            false,
+            Some("Name A–Z"),
+            0,
+            50,
+            None,
+        )
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| item.name)
+        .collect()
+    }
+
+    fn named_items(connection: &mut Connection, names: &[&str]) {
+        let mut data = snapshot("text@secondlife", "seed", "seed");
+        let template = data.items[0].clone();
+        data.items = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut item = template.clone();
+                item.id = format!("text-{index}");
+                item.name = (*name).into();
+                item
+            })
+            .collect();
+        import_snapshot(connection, data).unwrap();
+    }
+
+    #[test]
+    fn queries_without_index_words_do_not_return_the_whole_inventory() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        named_items(&mut connection, &["Plain coat", "Heart ♥ pin", "100% wool"]);
+        assert_eq!(search_names(&connection, "♥"), vec!["Heart ♥ pin"]);
+        assert_eq!(search_names(&connection, " % "), vec!["100% wool"]);
+        assert!(search_names(&connection, "★").is_empty());
+        assert_eq!(search_names(&connection, "  ").len(), 3);
+    }
+
+    #[test]
+    fn very_long_words_are_still_searched() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        // 30 characters, 90 UTF-8 bytes, and no word breaks.
+        let long = "ウィンターコレクションロングコート限定版セット衣装帽子手袋靴下";
+        named_items(&mut connection, &[long, "Plain coat"]);
+        assert_eq!(search_names(&connection, long), vec![long]);
+        assert!(search_names(&connection, &"z".repeat(80)).is_empty());
+    }
+
+    #[test]
+    fn decomposed_accents_match_like_composed_ones() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        named_items(&mut connection, &["Élégant jacket", "Plain coat"]);
+        assert_eq!(
+            search_names(&connection, "e\u{301}le\u{301}gant"),
+            vec!["Élégant jacket"]
+        );
+    }
+
+    #[test]
+    fn typo_fallback_keeps_accented_and_partial_words_matching() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        named_items(&mut connection, &["Élégant winter jacket", "Plain coat"]);
+        for query in ["élégant jackte", "wint jackte", "jackte el"] {
+            assert_eq!(
+                search_names(&connection, query),
+                vec!["Élégant winter jacket"],
+                "{query}"
+            );
+        }
+    }
+
+    fn noted_search(
+        connection: &Connection,
+        query: &str,
+        notes: &[&str],
+        filters: (Option<&str>, Option<&str>, bool),
+        sort: &str,
+        offset: u32,
+        limit: u32,
+    ) -> (Vec<String>, bool) {
+        let (kind, candidate, recent_only) = filters;
+        let notes = notes.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let page = search_page_in(
+            connection,
+            "text@secondlife".into(),
+            query.into(),
+            kind.map(str::to_string),
+            candidate.map(str::to_string),
+            recent_only,
+            Some(sort),
+            offset,
+            limit,
+            Some(&notes),
+        )
+        .unwrap();
+        (
+            page.items.into_iter().map(|item| item.id).collect(),
+            page.has_more,
+        )
+    }
+
+    fn noted_catalogue() -> Connection {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        let mut data = snapshot("text@secondlife", "seed", "seed");
+        let template = data.items[0].clone();
+        let now = now_timestamp();
+        data.items = [
+            ("path", "Alpha scarf", "Clothing", 1_600_000_000),
+            ("name", "Winter boots", "Clothing", 1_500_000_000),
+            ("note", "Zebra hat", "Object", now - 60),
+            ("both", "Beta gloves", "Clothing", 1_400_000_000),
+            ("card", "Demo card", "Notecard", 1_300_000_000),
+        ]
+        .into_iter()
+        .map(|(id, name, kind, created)| {
+            let mut item = template.clone();
+            item.id = id.into();
+            item.name = name.into();
+            item.kind = kind.into();
+            item.created_at = Some(created);
+            // Only "path" and "both" mention winter outside their name.
+            item.path = vec![if matches!(id, "path" | "both") {
+                "Winter".into()
+            } else {
+                "Archive".into()
+            }];
+            item
+        })
+        .collect();
+        import_snapshot(&mut connection, data).unwrap();
+        import_snapshot(
+            &mut connection,
+            snapshot("other@secondlife", "foreign", "Winter cape"),
+        )
+        .unwrap();
+        connection
+    }
+
+    const NOTES: &[&str] = &["note", "both", "card", "note", "missing", "foreign"];
+    const ANY: (Option<&str>, Option<&str>, bool) = (None, None, false);
+
+    #[test]
+    fn note_matches_join_text_matches_without_duplicates_in_each_sort_order() {
+        let connection = noted_catalogue();
+        let run = |sort| noted_search(&connection, "winter", NOTES, ANY, sort, 0, 50).0;
+        // Name match, then noted items (those matching elsewhere too before
+        // note-only ones), then other text matches.
+        assert_eq!(run("Relevance"), ["name", "both", "card", "note", "path"]);
+        assert_eq!(run("Name A–Z"), ["path", "both", "card", "name", "note"]);
+        assert_eq!(
+            run("Newest first"),
+            ["note", "path", "name", "both", "card"]
+        );
+    }
+
+    #[test]
+    fn note_matches_respect_filters() {
+        let connection = noted_catalogue();
+        let run =
+            |filters| noted_search(&connection, "winter", NOTES, filters, "Name A–Z", 0, 50).0;
+        assert_eq!(run((Some("Object"), None, false)), ["note"]);
+        assert_eq!(run((None, Some("Demo-like name"), false)), ["card"]);
+        assert_eq!(run((None, None, true)), ["note"]);
+    }
+
+    #[test]
+    fn note_matches_paginate_without_gaps() {
+        let connection = noted_catalogue();
+        for sort in ["Relevance", "Name A–Z", "Newest first"] {
+            let all = noted_search(&connection, "winter", NOTES, ANY, sort, 0, 50).0;
+            let mut paged = Vec::new();
+            for offset in (0..6).step_by(2) {
+                let (ids, has_more) =
+                    noted_search(&connection, "winter", NOTES, ANY, sort, offset, 2);
+                assert_eq!(has_more, offset + 2 < 5, "{sort} {offset}");
+                paged.extend(ids);
+            }
+            assert_eq!(paged, all, "{sort}");
+        }
+    }
+
+    #[test]
+    fn note_only_matches_replace_typo_guesses_and_blank_queries_ignore_notes() {
+        let connection = noted_catalogue();
+        let run = |query, notes: &[&str], offset| {
+            noted_search(&connection, query, notes, ANY, "Name A–Z", offset, 50).0
+        };
+        assert_eq!(run("wintr", &[], 0), ["path", "both", "name"]);
+        assert_eq!(run("wintr", &["note"], 0), ["note"]);
+        // Past the end of the note matches, typo results must not appear.
+        assert!(run("wintr", &["note"], 1).is_empty());
+        // Ids that match no item do not switch typo tolerance off.
+        assert_eq!(run("wintr", &["missing"], 0), ["path", "both", "name"]);
+        assert_eq!(run("  ", &["note"], 0).len(), 5);
+        assert_eq!(run("♥", &["note"], 0), ["note"]);
+    }
+
+    #[test]
+    fn thousands_of_note_ids_are_accepted() {
+        let connection = noted_catalogue();
+        let mut ids = (0..50_000)
+            .map(|index| format!("unknown-{index}"))
+            .collect::<Vec<_>>();
+        ids.push("note".into());
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            noted_search(&connection, "qqqq", &ids, ANY, "Relevance", 0, 50).0,
+            ["note"]
+        );
     }
 
     #[test]
@@ -3069,37 +3374,20 @@ mod tests {
                ('avatar-a', 'item-a', 'Soft wool jacket', 'Clothing / Winter', '', 'outerwear'),
                ('avatar-b', 'item-b', 'Soft wool jacket', 'Clothing', '', '');"
         ).unwrap();
-        let hits = fuzzy_search_page(
-            &connection,
-            "avatar-a",
-            "jackte",
-            None,
-            None,
-            false,
-            "Relevance",
-            i64::MIN,
-            i64::MAX,
-            0,
-            300,
-        )
-        .unwrap();
+        let filters = SearchFilters {
+            avatar_id: "avatar-a",
+            kind: None,
+            candidate_filter: None,
+            recent_only: false,
+            recent_cutoff: i64::MIN,
+            now: i64::MAX,
+            sort: "Relevance",
+        };
+        let hits = fuzzy_search_page(&connection, "jackte", &filters, 0, 300).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "item-a");
 
-        let tag_hits = fuzzy_search_page(
-            &connection,
-            "avatar-a",
-            "outerwer",
-            None,
-            None,
-            false,
-            "Relevance",
-            i64::MIN,
-            i64::MAX,
-            0,
-            300,
-        )
-        .unwrap();
+        let tag_hits = fuzzy_search_page(&connection, "outerwer", &filters, 0, 300).unwrap();
         assert_eq!(tag_hits.len(), 1);
         assert_eq!(tag_hits[0].id, "item-a");
     }
